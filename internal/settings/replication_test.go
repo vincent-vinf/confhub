@@ -41,11 +41,16 @@ func TestNATSReplicationTLSSettings(t *testing.T) {
 		secure                                  bool
 		wantError                               string
 	}{
-		{name: "plaintext seeds", seeds: "nats://broker-1:4222, nats://broker-2:4222"},
+		{name: "plaintext seeds with default and explicit ports", seeds: "nats://broker-1, nats://[::1]:4222/"},
 		{name: "force verified TLS", seeds: "nats://broker:4222", required: "true", secure: true},
 		{name: "TLS scheme requires TLS for every seed", seeds: "nats://broker-1:4222,tls://broker-2:4222", secure: true},
 		{name: "invalid TLS switch", seeds: "nats://broker:4222", required: "sometimes", wantError: "must be boolean"},
 		{name: "invalid second seed", seeds: "nats://broker:4222,https://other:4222", wantError: "invalid NATS replication URL"},
+		{name: "empty query", seeds: "nats://broker?", wantError: "invalid NATS replication URL"},
+		{name: "empty fragment", seeds: "nats://broker#", wantError: "invalid NATS replication URL"},
+		{name: "out of range port", seeds: "tls://broker:65536", wantError: "invalid NATS replication URL port"},
+		{name: "zero port", seeds: "nats://broker:0", wantError: "invalid NATS replication URL port"},
+		{name: "trailing slash without port", seeds: "nats://broker/", wantError: "requires an explicit port"},
 		{name: "missing CA", seeds: "nats://broker:4222", caFile: t.TempDir() + "/missing.pem", wantError: "read replication TLS CA"},
 		{name: "unpaired identity", seeds: "nats://broker:4222", certFile: "client.pem", wantError: "must be configured together"},
 	} {

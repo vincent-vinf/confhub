@@ -153,8 +153,17 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 			}
 			for _, seed := range strings.Split(s.ReplicationURL, ",") {
 				u, err := url.Parse(strings.TrimSpace(seed))
-				if err != nil || u.Hostname() == "" || (u.Scheme != "nats" && u.Scheme != "tls") || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+				if err != nil || u.Hostname() == "" || (u.Scheme != "nats" && u.Scheme != "tls") || strings.Contains(seed, "#") || u.RawQuery != "" || u.ForceQuery || (u.Path != "" && u.Path != "/") {
 					return s, fmt.Errorf("invalid NATS replication URL")
+				}
+				if port := u.Port(); port != "" {
+					number, err := strconv.ParseUint(port, 10, 16)
+					if err != nil || number == 0 {
+						return s, fmt.Errorf("invalid NATS replication URL port")
+					}
+				} else if u.Path != "" {
+					// nats.go appends its default port to the seed string, not to the URL host.
+					return s, fmt.Errorf("invalid NATS replication URL: a trailing slash requires an explicit port")
 				}
 				natsTLS.Required = natsTLS.Required || u.Scheme == "tls"
 			}
