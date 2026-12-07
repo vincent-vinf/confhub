@@ -62,12 +62,17 @@ flag 优先于环境变量，所有环境变量前缀为 `CONFHUB_`。常规数�
 | `--replication-url` | `REPLICATION_URL` | 边缘必填；NATS 模式云端也必填 |
 | `--replication-token` | `REPLICATION_TOKEN` | 云端/边缘必填，至少 32 字节 |
 | `--replication-subject` | `REPLICATION_SUBJECT` | `confhub.replication`，不能包含通配符 |
+| `--replication-tls-required` | `REPLICATION_TLS_REQUIRED` | `false`；设为 `true` 时，即使地址仍使用 `nats://` 也要求 TLS |
+| `--replication-tls-ca-file` | `REPLICATION_TLS_CA_FILE` | 可选，容器内的 PEM CA 文件；不设置时使用系统根证书 |
+| `--replication-tls-cert-file` / `--replication-tls-key-file` | `REPLICATION_TLS_CERT_FILE` / `REPLICATION_TLS_KEY_FILE` | 可选，Broker 启用客户端证书验证时成对设置 |
 | `--replication-lease` | `REPLICATION_LEASE` | `30s`，至少 `3s` |
 | `--replication-standby-interval` | `REPLICATION_STANDBY_INTERVAL` | `5s`，必须为正数；备用实例检查/竞争同步租约的间隔 |
 
 本实例配置变更与云端复制水位检查共用 `CONFHUB_POLL_INTERVAL`，默认 `1s`；`CONFHUB_SYNC_FAILURE_TIMEOUT` 默认 `10s`。备用实例启动时立即检查租约，后续每次检查结束后等待 `CONFHUB_REPLICATION_STANDBY_INTERVAL`；取消可立即中断等待。主同步实例仍每隔租约时长的三分之一续租（默认 `10s`），云边会话仍每 `2s` 交换水位/收讫信息。正常情况下，云端发布到边缘客户端通知需等待云端和边缘各一次检查，约 `0～2s` 加传输与处理时间；备用检查默认 `5s` 可能在租约到期或释放后额外增加最多约 `5s` 接管等待。
 
-WebSocket 地址例：`wss://cloud.example/api/replication/watch`；NATS 地址例：`tls://user:password@broker.example:4222`。云端/边缘的同步 token 必须一致，不能使用管理员 JWT 代替。生产跨网使用 TLS；NATS 配置 Broker 认证和 subject 权限，禁止未授权读取/发布会话 subject。示例的共享密码适合本地演示，生产应配置机器账号和权限。
+WebSocket 地址例：`wss://cloud.example/api/replication/watch`；NATS 支持用逗号分隔多个地址，例如 `tls://nats-1.example:4222,tls://nats-2.example:4222`。只要有一个 `tls://` 地址，或配置了 TLS CA、客户端证书对或强制 TLS 开关，**所有种子地址**都必须通过 TLS 及主机名验证，失败不会回退明文。旧的 `nats://` 部署不配置这些选项时行为不变，WebSocket 不受影响。
+
+私有 CA 部署在 Cloud 和 Edge 的每个 ConfHub 容器里只读挂载根证书，例如挂到 `/etc/confhub/nats/root-ca.crt`，并设置 `CONFHUB_REPLICATION_TLS_CA_FILE=/etc/confhub/nats/root-ca.crt`、`CONFHUB_REPLICATION_TLS_REQUIRED=true`。官方镜像以 UID `10001` 运行，只挂载公开 CA 文件，并确保该 UID 有读权限（例如公开 CA 文件为 `0644`）；如果配置客户端私钥，单独限制其读权限，不要随 CA 文件放宽。现有 Broker 用户名和密码可以保持不变；证书 SAN 须覆盖各 Broker 的拨号地址。云端/边缘的同步 token 必须一致，不能使用管理员 JWT 代替。生产跨网使用 TLS；NATS 配置 Broker 认证和 subject 权限，禁止未授权读取/发布会话 subject。示例的共享密码适合本地演示，生产应配置机器账号和权限。
 
 边缘页面隐藏新建、批量修改、发布、回退、规则修改、组织管理、用户管理和密码修改入口，直接访问相应管理写接口也会被拒绝。边缘“本地版本”只展示当前全量版本和 beta，不展示或查询云端历史；目录从活动镜像中提取，不会显示已删除配置所在的遗留目录。灰度标签试算使用本地镜像，在线客户端只展示当前边缘共享数据库中的连接。
 

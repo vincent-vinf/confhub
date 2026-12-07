@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nats-io/nats.go"
 	"github.com/vincent-vinf/confhub/internal/settings"
 )
 
@@ -31,6 +32,57 @@ func TestEdgeUsesLocalLoginAndDedicatedReplicationCredentials(t *testing.T) {
 		if _, err := settings.Parse(args, env); err == nil {
 			t.Fatal("accepted invalid edge settings", args)
 		}
+	}
+}
+
+func TestNATSReplicationTLSSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, seeds, required, caFile, certFile string
+		secure                                  bool
+		wantError                               string
+	}{
+		{name: "plaintext seeds", seeds: "nats://broker-1:4222, nats://broker-2:4222"},
+		{name: "force verified TLS", seeds: "nats://broker:4222", required: "true", secure: true},
+		{name: "TLS scheme requires TLS for every seed", seeds: "nats://broker-1:4222,tls://broker-2:4222", secure: true},
+		{name: "invalid TLS switch", seeds: "nats://broker:4222", required: "sometimes", wantError: "must be boolean"},
+		{name: "invalid second seed", seeds: "nats://broker:4222,https://other:4222", wantError: "invalid NATS replication URL"},
+		{name: "missing CA", seeds: "nats://broker:4222", caFile: t.TempDir() + "/missing.pem", wantError: "read replication TLS CA"},
+		{name: "unpaired identity", seeds: "nats://broker:4222", certFile: "client.pem", wantError: "must be configured together"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := func(key string) string {
+				return map[string]string{
+					"CONFHUB_DSN":                       "postgres://test/local",
+					"CONFHUB_JWT_SECRET":                "test-jwt-secret-at-least-32-bytes-long",
+					"CONFHUB_ROLE":                      "cloud",
+					"CONFHUB_REPLICATION_TRANSPORT":     "nats",
+					"CONFHUB_REPLICATION_TOKEN":         "test-replication-token-at-least-32-bytes",
+					"CONFHUB_REPLICATION_URL":           tc.seeds,
+					"CONFHUB_REPLICATION_TLS_REQUIRED":  tc.required,
+					"CONFHUB_REPLICATION_TLS_CA_FILE":   tc.caFile,
+					"CONFHUB_REPLICATION_TLS_CERT_FILE": tc.certFile,
+				}[key]
+			}
+			s, err := settings.Parse(nil, env)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want error containing %q, got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			options := nats.GetDefaultOptions()
+			for _, opt := range s.ReplicationNATSOptions {
+				if err := opt(&options); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if options.Secure != tc.secure || tc.secure && (options.TLSConfig == nil || options.TLSConfig.InsecureSkipVerify) {
+				t.Fatalf("unexpected TLS settings: secure=%v config=%v", options.Secure, options.TLSConfig != nil)
+			}
+		})
 	}
 }
 

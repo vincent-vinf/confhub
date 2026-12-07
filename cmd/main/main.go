@@ -73,7 +73,7 @@ func run() error {
 		source = storage.MirrorSource{Store: store}
 		dial := func(ctx context.Context) (replication.Conn, error) {
 			if options.ReplicationTransport == "nats" {
-				return transport.DialNATS(ctx, options.ReplicationURL, options.ReplicationSubject, options.ReplicationToken)
+				return transport.DialNATS(ctx, options.ReplicationURL, options.ReplicationSubject, options.ReplicationToken, options.ReplicationNATSOptions...)
 			}
 			return transport.DialWebSocket(ctx, options.ReplicationURL, options.ReplicationToken)
 		}
@@ -111,7 +111,7 @@ func run() error {
 			for ctx.Err() == nil {
 				_ = transport.ListenNATS(ctx, options.ReplicationURL, options.ReplicationSubject, options.ReplicationToken, func(sessionCtx context.Context, conn replication.Conn) {
 					_ = publisher.Serve(sessionCtx, conn)
-				})
+				}, options.ReplicationNATSOptions...)
 				if ctx.Err() != nil {
 					return
 				}

@@ -40,7 +40,7 @@ type natsConn struct {
 	out      chan []byte
 }
 
-func connectNATS(ctx context.Context, address string) (*nats.Conn, error) {
+func connectNATS(ctx context.Context, address string, tlsOptions ...nats.Option) (*nats.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -50,7 +50,8 @@ func connectNATS(ctx context.Context, address string) (*nats.Conn, error) {
 	}
 	// A silent WAN partition must retire the shared cloud connection too;
 	// the broker client's two-minute default would delay new sessions.
-	return nats.Connect(address, nats.Timeout(timeout), nats.NoReconnect(), nats.FlusherTimeout(10*time.Second), nats.PingInterval(2*time.Second), nats.MaxPingsOutstanding(2), nats.Name("confhub-replication"))
+	options := []nats.Option{nats.Timeout(timeout), nats.NoReconnect(), nats.FlusherTimeout(10 * time.Second), nats.PingInterval(2 * time.Second), nats.MaxPingsOutstanding(2), nats.Name("confhub-replication")}
+	return nats.Connect(address, append(options, tlsOptions...)...)
 }
 func subscribe(nc *nats.Conn, input, output string, owns bool) (*natsConn, error) {
 	sub, err := nc.SubscribeSync(input)
@@ -131,13 +132,13 @@ func (n *natsConn) Close() error {
 
 // DialNATS creates a dedicated bidirectional session. Each edge has distinct
 // subjects: changes are not load-balanced between independent edge mirrors.
-func DialNATS(ctx context.Context, address, subject, token string) (replication.Conn, error) {
+func DialNATS(ctx context.Context, address, subject, token string, tlsOptions ...nats.Option) (replication.Conn, error) {
 	if !ValidSubject(subject) {
 		return nil, errors.New("invalid NATS replication subject")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	nc, err := connectNATS(ctx, address)
+	nc, err := connectNATS(ctx, address, tlsOptions...)
 	if err != nil {
 		return nil, err
 	}
@@ -211,11 +212,11 @@ func openNATSSession(ctx context.Context, nc *nats.Conn, subject, token string) 
 // ListenNATS accepts bounded sessions and runs the same handler as WebSocket.
 // The open request is load-balanced among cloud replicas; session traffic is not.
 // Broker permissions must restrict session subjects to trusted cloud/edge peers.
-func ListenNATS(ctx context.Context, address, subject, token string, handler func(context.Context, replication.Conn)) error {
+func ListenNATS(ctx context.Context, address, subject, token string, handler func(context.Context, replication.Conn), tlsOptions ...nats.Option) error {
 	if !ValidSubject(subject) || len(token) < 32 {
 		return errors.New("invalid NATS replication settings")
 	}
-	nc, err := connectNATS(ctx, address)
+	nc, err := connectNATS(ctx, address, tlsOptions...)
 	if err != nil {
 		return err
 	}

@@ -4,12 +4,15 @@ package settings
 import (
 	"flag"
 	"fmt"
-	"github.com/vincent-vinf/confhub/internal/replication/transport"
 	"io"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
+
+	"github.com/nats-io/nats.go"
+	"github.com/vincent-vinf/confhub/internal/replication/transport"
 )
 
 type Settings struct {
@@ -22,6 +25,7 @@ type Settings struct {
 	Role, ReplicationTransport, ReplicationURL, ReplicationToken, ReplicationSubject string
 	ReplicationLease, ReplicationStandbyInterval                                     time.Duration
 	ReadOnly                                                                         bool
+	ReplicationNATSOptions                                                           []nats.Option
 }
 
 func Parse(args []string, getenv func(string) string) (Settings, error) {
@@ -47,6 +51,11 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.ReplicationURL, "replication-url", env("REPLICATION_URL", ""), "cloud WebSocket endpoint or NATS broker URL")
 	f.StringVar(&s.ReplicationToken, "replication-token", env("REPLICATION_TOKEN", ""), "dedicated cloud-edge token (at least 32 bytes)")
 	f.StringVar(&s.ReplicationSubject, "replication-subject", env("REPLICATION_SUBJECT", "confhub.replication"), "NATS replication subject prefix")
+	var natsTLS transport.NATSClientTLS
+	tlsRequired := f.String("replication-tls-required", env("REPLICATION_TLS_REQUIRED", "false"), "require verified TLS for NATS replication")
+	f.StringVar(&natsTLS.CAFile, "replication-tls-ca-file", env("REPLICATION_TLS_CA_FILE", ""), "PEM CA bundle for NATS replication (default: system roots)")
+	f.StringVar(&natsTLS.CertFile, "replication-tls-cert-file", env("REPLICATION_TLS_CERT_FILE", ""), "optional NATS replication client certificate PEM")
+	f.StringVar(&natsTLS.KeyFile, "replication-tls-key-file", env("REPLICATION_TLS_KEY_FILE", ""), "optional NATS replication client private key PEM")
 	// Register string defaults so invalid environment values are rejected rather
 	// than silently replaced by defaults.
 	values := map[string]*string{}
@@ -134,16 +143,32 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 		if len(s.ReplicationToken) < 32 {
 			return s, fmt.Errorf("replication-token must contain at least 32 bytes")
 		}
-		if s.Role == "edge" || s.ReplicationTransport == "nats" {
+		if s.ReplicationTransport == "nats" {
+			if !transport.ValidSubject(s.ReplicationSubject) {
+				return s, fmt.Errorf("invalid NATS replication subject")
+			}
+			natsTLS.Required, err = strconv.ParseBool(*tlsRequired)
+			if err != nil {
+				return s, fmt.Errorf("replication-tls-required must be boolean")
+			}
+			for _, seed := range strings.Split(s.ReplicationURL, ",") {
+				u, err := url.Parse(strings.TrimSpace(seed))
+				if err != nil || u.Hostname() == "" || (u.Scheme != "nats" && u.Scheme != "tls") || u.Fragment != "" || u.RawQuery != "" || (u.Path != "" && u.Path != "/") {
+					return s, fmt.Errorf("invalid NATS replication URL")
+				}
+				natsTLS.Required = natsTLS.Required || u.Scheme == "tls"
+			}
+			s.ReplicationNATSOptions, err = natsTLS.Options()
+			if err != nil {
+				return s, err
+			}
+		} else if s.Role == "edge" {
 			u, err := url.Parse(s.ReplicationURL)
 			if err != nil || u.Host == "" || u.Fragment != "" || u.RawQuery != "" {
 				return s, fmt.Errorf("invalid replication-url")
 			}
-			if s.ReplicationTransport == "websocket" && (u.Scheme != "ws" && u.Scheme != "wss" || u.User != nil) {
+			if (u.Scheme != "ws" && u.Scheme != "wss") || u.User != nil {
 				return s, fmt.Errorf("websocket replication-url must use ws or wss without user info")
-			}
-			if s.ReplicationTransport == "nats" && (u.Scheme != "nats" && u.Scheme != "tls" || !transport.ValidSubject(s.ReplicationSubject)) {
-				return s, fmt.Errorf("invalid NATS replication URL or subject")
 			}
 		}
 	}
