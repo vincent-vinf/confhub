@@ -1,0 +1,19 @@
+# Overlay for compose.yaml, compose.mysql.yaml or compose.readonly.yaml.
+x-https: &https
+  environment:
+    CONFHUB_HTTPS: "true"
+    CONFHUB_HTTPS_DIR: /app/tls
+  volumes:
+    - console-tls:/app/tls
+  healthcheck:
+    # Loopback probe only; external clients must verify the certificate.
+    test: [CMD, wget, --no-check-certificate, -q, -O, /dev/null, https://127.0.0.1:8080/health/ready]
+services:
+  app:
+    <<: *https
+  app2:
+    <<: *https
+  app3:
+    <<: *https
+volumes:
+  console-tls: {}

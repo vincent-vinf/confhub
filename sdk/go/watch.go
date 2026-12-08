@@ -17,7 +17,7 @@ type Callback func(context.Context, Snapshot)
 // Zero values preserve Subscribe's behavior.
 type SubscribeOptions struct {
 	// SkipInitial suppresses the initial state, while keeping changes that
-	// arrive between the initial HTTP read and WebSocket registration.
+	// are observed after the initial read.
 	SkipInitial bool
 	// RequireExisting rejects a missing configuration before replacing a watch.
 	RequireExisting bool
@@ -64,7 +64,7 @@ func (c *Client) SubscribeWithOptions(ctx context.Context, key Key, options Subs
 	if ctx.Err() != nil {
 		return Snapshot{}, ctx.Err()
 	}
-	// A current watch may have received a newer state during the HTTP read.
+	// A current watch may have received a newer state during the initial read.
 	value = c.records[key]
 	if options.RequireExisting && value.Deleted {
 		return value, ErrNotFound
@@ -117,7 +117,12 @@ func (c *Client) SubscribeWithOptions(ctx context.Context, key Key, options Subs
 			}
 		}
 	}()
-	c.resetLocked()
+	if c.nats != nil {
+		c.wg.Add(1)
+		go c.pollNATS(key, sub)
+	} else {
+		c.resetLocked()
+	}
 	return value, nil
 }
 
@@ -161,6 +166,9 @@ func (c *Client) enqueueLocked(sub *subscription, value Snapshot) {
 // Subscription changes rebuild the single multiplexed connection. The
 // generation fence discards a dial or message from an obsolete connection.
 func (c *Client) resetLocked() {
+	if c.nats != nil {
+		return
+	}
 	c.generation++
 	if c.conn != nil {
 		c.conn.Close()

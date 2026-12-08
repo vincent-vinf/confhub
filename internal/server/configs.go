@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -236,33 +237,44 @@ func queryTags(c *gin.Context) (map[string]string, error) {
 			return nil, fmt.Errorf("%w: tags must be a JSON string map", config.ErrInvalid)
 		}
 	}
-	return tags, config.ValidateTags(tags)
+	return tags, nil
 }
 func (s *Server) clientGet(c *gin.Context) {
 	k := config.Key{Namespace: c.DefaultQuery("namespace", "public"), Group: c.DefaultQuery("group", "DEFAULT_GROUP"), Name: c.Query("name")}
-	if err := k.Validate(); err != nil {
-		s.respond(c, nil, err)
-		return
-	}
 	tags, err := queryTags(c)
 	if err != nil {
 		s.respond(c, nil, err)
 		return
 	}
+	value, err := s.ClientConfig(c.Request.Context(), k, tags)
+	if err == nil && value.Deleted {
+		c.JSON(404, value)
+		return
+	}
+	s.respond(c, value, err)
+}
+
+// ClientConfig resolves the effective snapshot for either client transport.
+func (s *Server) ClientConfig(ctx context.Context, k config.Key, tags map[string]string) (config.Effective, error) {
+	if err := k.Validate(); err != nil {
+		return config.Effective{}, err
+	}
+	if err := config.ValidateTags(tags); err != nil {
+		return config.Effective{}, err
+	}
 	var state *config.State
+	var err error
 	var sequence int64
 	if s.hub != nil {
-		state, sequence, err = s.hub.Current(c.Request.Context(), k)
+		state, sequence, err = s.hub.Current(ctx, k)
 	} else {
-		state, sequence, err = s.store.Current(c.Request.Context(), k)
+		state, sequence, err = s.store.Current(ctx, k)
 	}
 	if errors.Is(err, config.ErrNotFound) {
-		c.JSON(404, config.Effective{Key: k, Sequence: sequence, Deleted: true})
-		return
+		return config.Effective{Key: k, Sequence: sequence, Deleted: true}, nil
 	}
 	if err != nil {
-		s.respond(c, nil, err)
-		return
+		return config.Effective{}, err
 	}
-	s.respond(c, config.Resolve(state, tags), nil)
+	return config.Resolve(state, tags), nil
 }

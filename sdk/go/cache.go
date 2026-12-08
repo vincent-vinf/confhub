@@ -20,10 +20,21 @@ func (c *Client) initCache(directory string) error {
 	}
 	addresses := append([]string(nil), c.addresses...)
 	sort.Strings(addresses)
-	raw, _ := json.Marshal(struct {
-		Addresses []string
-		Tags      string
-	}{addresses, c.tags})
+	identity := struct {
+		Addresses       []string
+		Tags            string
+		Transport       string `json:",omitempty"`
+		Subject         string `json:",omitempty"`
+		Inbox           string `json:",omitempty"`
+		CertFingerprint string `json:",omitempty"`
+	}{Addresses: addresses, Tags: c.tags}
+	if c.nats != nil {
+		identity.Transport = "nats"
+		identity.Subject = c.nats.subject
+		identity.Inbox = c.nats.inboxPrefix
+		identity.CertFingerprint = c.nats.certFingerprint
+	}
+	raw, _ := json.Marshal(identity)
 	c.cachePath = filepath.Join(directory, digest(raw))
 	if err := os.MkdirAll(c.cachePath, 0700); err != nil {
 		return fmt.Errorf("confhub: cannot create cache directory: %w", err)
@@ -70,7 +81,7 @@ func (c *Client) persist(value Snapshot) error {
 	return os.Rename(file.Name(), path)
 }
 
-// applyLocked orders HTTP and watch results by commit sequence, never by the
+// applyLocked orders transport results by commit sequence, never by the
 // effective version number. Tombstones retain the watermark but no content.
 func (c *Client) applyLocked(value Snapshot) Snapshot {
 	if previous, ok := c.records[value.Key]; ok {

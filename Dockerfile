@@ -22,7 +22,8 @@ FROM registry.cn-hangzhou.aliyuncs.com/bodesi/alpine:3.23
 WORKDIR /app
 RUN apk add --no-cache ca-certificates && \
     addgroup --system confhub && \
-    adduser --system --disabled-password --no-create-home --uid 10001 --ingroup confhub confhub
+    adduser --system --disabled-password --no-create-home --uid 10001 --ingroup confhub confhub && \
+    mkdir -m 0700 /app/tls && chown confhub:confhub /app/tls
 COPY --from=builder --chown=confhub:confhub /out/confhub ./confhub
 COPY --from=frontend-builder --chown=confhub:confhub /frontend/dist ./frontend
 USER confhub:confhub

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/replication/transport"
 )
 
@@ -21,11 +22,14 @@ type Settings struct {
 	CacheBytes                                                                       int64
 	HistoryLimit                                                                     int
 	CookieSecure                                                                     bool
+	HTTPS                                                                            HTTPSSettings
 	Migrate                                                                          bool
 	Role, ReplicationTransport, ReplicationURL, ReplicationToken, ReplicationSubject string
 	ReplicationLease, ReplicationStandbyInterval                                     time.Duration
 	ReadOnly                                                                         bool
 	ReplicationNATSOptions                                                           []nats.Option
+	ClientHTTP, ClientNATS                                                           bool
+	ClientNATSOptions                                                                clientnats.Options
 }
 
 func Parse(args []string, getenv func(string) string) (Settings, error) {
@@ -44,6 +48,7 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.AdminPassword, "admin-password", env("ADMIN_PASSWORD", ""), "initial admin password")
 	f.StringVar(&s.JWTSecret, "jwt-secret", env("JWT_SECRET", ""), "shared JWT signing secret (at least 32 bytes)")
 	f.StringVar(&s.StaticDir, "static-dir", env("STATIC_DIR", "/app/frontend"), "React build directory")
+	s.HTTPS.flags(f, env)
 	readOnly, readOnlyErr := strconv.ParseBool(env("READ_ONLY", "false"))
 	f.BoolVar(&s.ReadOnly, "read-only", readOnly, "serve existing data without database writes")
 	f.StringVar(&s.Role, "role", env("ROLE", "standalone"), "standalone, cloud or edge")
@@ -56,6 +61,11 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&natsTLS.CAFile, "replication-tls-ca-file", env("REPLICATION_TLS_CA_FILE", ""), "PEM CA bundle for NATS replication (default: system roots)")
 	f.StringVar(&natsTLS.CertFile, "replication-tls-cert-file", env("REPLICATION_TLS_CERT_FILE", ""), "optional NATS replication client certificate PEM")
 	f.StringVar(&natsTLS.KeyFile, "replication-tls-key-file", env("REPLICATION_TLS_KEY_FILE", ""), "optional NATS replication client private key PEM")
+	f.StringVar(&s.ClientNATSOptions.URL, "client-nats-url", env("CLIENT_NATS_URL", ""), "business NATS broker tls:// URLs")
+	f.StringVar(&s.ClientNATSOptions.Subject, "client-nats-subject", env("CLIENT_NATS_SUBJECT", clientnats.DefaultSubject), "business NATS request subject prefix")
+	f.StringVar(&s.ClientNATSOptions.CAFile, "client-nats-ca-file", env("CLIENT_NATS_CA_FILE", ""), "PEM CA for business NATS broker verification")
+	f.StringVar(&s.ClientNATSOptions.CertFile, "client-nats-cert-file", env("CLIENT_NATS_CERT_FILE", ""), "business NATS mTLS client certificate")
+	f.StringVar(&s.ClientNATSOptions.KeyFile, "client-nats-key-file", env("CLIENT_NATS_KEY_FILE", ""), "business NATS mTLS client key")
 	// Register string defaults so invalid environment values are rejected rather
 	// than silently replaced by defaults.
 	values := map[string]*string{}
@@ -65,6 +75,7 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 		{"cache-bytes", "CACHE_BYTES", "67108864"}, {"history-limit", "HISTORY_LIMIT", "100"}, {"cookie-secure", "COOKIE_SECURE", "false"},
 		{"replication-lease", "REPLICATION_LEASE", "30s"},
 		{"replication-standby-interval", "REPLICATION_STANDBY_INTERVAL", "5s"},
+		{"client-http", "CLIENT_HTTP", "true"}, {"client-nats", "CLIENT_NATS", "false"},
 	} {
 		p := new(string)
 		f.StringVar(p, v.name, env(v.key, v.def), v.key)
@@ -75,6 +86,9 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 		args = args[1:]
 	}
 	if err := f.Parse(args); err != nil {
+		return s, err
+	}
+	if err := s.HTTPS.validate(f); err != nil {
 		return s, err
 	}
 	// An explicit flag overrides the environment, including an invalid value.
@@ -114,9 +128,11 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	if err != nil || s.HistoryLimit < 1 {
 		return s, fmt.Errorf("history-limit must be positive")
 	}
-	s.CookieSecure, err = strconv.ParseBool(*values["cookie-secure"])
-	if err != nil {
-		return s, fmt.Errorf("cookie-secure must be boolean")
+	for name, p := range map[string]*bool{"cookie-secure": &s.CookieSecure, "client-http": &s.ClientHTTP, "client-nats": &s.ClientNATS} {
+		*p, err = strconv.ParseBool(*values[name])
+		if err != nil {
+			return s, fmt.Errorf("%s must be boolean", name)
+		}
 	}
 	if s.Database != "postgres" && s.Database != "mysql" {
 		return s, fmt.Errorf("database must be postgres or mysql")
@@ -138,6 +154,10 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	}
 	if s.ReplicationLease < 3*time.Second {
 		return s, fmt.Errorf("replication-lease must be at least 3s")
+	}
+	if !s.Migrate && s.ClientNATS && s.Role != "standalone" && s.ReplicationTransport == "nats" &&
+		(s.ClientNATSOptions.Subject == s.ReplicationSubject || strings.HasPrefix(s.ClientNATSOptions.Subject, s.ReplicationSubject+".")) {
+		return s, fmt.Errorf("business NATS subject must not use the replication subject namespace")
 	}
 	if !s.Migrate && s.Role != "standalone" {
 		if len(s.ReplicationToken) < 32 {

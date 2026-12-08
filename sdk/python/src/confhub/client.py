@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .cache import DiskCache
+from .nats import NATSOptions, NATSTransport, validate_addresses
 from .types import MAX_WIRE_BYTES, Closed, Key, NotFound, Snapshot, Unavailable
 
 Callback = Callable[[Snapshot], Awaitable[None] | None]
@@ -49,21 +50,23 @@ class AsyncClient:
         tags: Mapping[str, str] | None = None,
         timeout: float = 2.0,
         cache_dir: str | os.PathLike[str] | None = None,
+        nats: NATSOptions | None = None,
     ) -> None:
         if isinstance(addresses, str) or not addresses or timeout <= 0:
             raise ValueError("server addresses and a positive timeout are required")
-        normalized = []
-        for address in addresses:
-            parsed = urlsplit(address)
-            if (
-                parsed.scheme not in ("http", "https")
-                or not parsed.netloc
-                or parsed.username is not None
-                or parsed.query
-                or parsed.fragment
-            ):
-                raise ValueError("invalid server address")
-            normalized.append(address.rstrip("/"))
+        if nats is not None:
+            validate_addresses(addresses)
+        else:
+            for address in addresses:
+                parsed = urlsplit(address)
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or not parsed.netloc
+                    or parsed.username is not None
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    raise ValueError("invalid server address")
         context = {"sys.hostname": socket.gethostname(), "sys.ip": _local_ip()}
         context.update(tags or {})
         if len(context) > 64 or any(
@@ -75,14 +78,22 @@ class AsyncClient:
             for key, value in context.items()
         ):
             raise ValueError("invalid routing tags")
-        self._addresses = tuple(normalized)
+        self._addresses = tuple(address.rstrip("/") for address in addresses)
+        self._nats = NATSTransport(self._addresses, nats, timeout) if nats is not None else None
         self._tags = json.dumps(context, sort_keys=True, ensure_ascii=False)
         self._timeout = timeout
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._records: dict[Key, Snapshot] = {}
-        self._disk = DiskCache(cache_dir, self._addresses, self._tags)
+        cache_scope = self._addresses
+        if self._nats is not None:
+            options = self._nats.options
+            identity = json.dumps(
+                ["nats", options.subject, options.inbox_prefix, self._nats.cert_fingerprint]
+            )
+            cache_scope = (*cache_scope, identity)
+        self._disk = DiskCache(cache_dir, cache_scope, self._tags)
         self._lock = asyncio.Lock()
         self.errors: asyncio.Queue[Exception] = asyncio.Queue(maxsize=1)
         self._subscriptions: dict[Key, _Subscription] = {}
@@ -91,13 +102,16 @@ class AsyncClient:
         self._generation = 0
         self._wake = asyncio.Event()
 
-    async def _transport(self) -> aiohttp.ClientSession:
+    def _check_loop(self) -> None:
         if self._closed:
             raise Closed("client closed")
         loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not loop:
             raise RuntimeError("AsyncClient must be used on its original event loop")
         self._loop = loop
+
+    async def _transport(self) -> aiohttp.ClientSession:
+        self._check_loop()
         if self._session is None:
             self._session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self._timeout)
@@ -105,6 +119,22 @@ class AsyncClient:
         return self._session
 
     async def get(self, key: Key) -> Snapshot:
+        if self._nats is None:
+            return await self._get_http(key)
+        self._check_loop()
+        try:
+            value = await self._nats.get(key, self._tags)
+        except Unavailable:
+            return await self._cached(key)
+        return await self._accept_online(value)
+
+    async def _accept_online(self, value: Snapshot) -> Snapshot:
+        value = await self._accept(value)
+        if value.deleted:
+            raise NotFound(value)
+        return value
+
+    async def _get_http(self, key: Key) -> Snapshot:
         session = await self._transport()
         params = {**key.to_dict(), "tags": self._tags}
         for address in self._addresses:
@@ -122,10 +152,7 @@ class AsyncClient:
                         raise ValueError("configuration response mismatch")
             except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
                 continue
-            value = await self._accept(value)
-            if value.deleted:
-                raise NotFound(value)
-            return value
+            return await self._accept_online(value)
         if self._closed:
             raise Closed("client closed")
         return await self._cached(key)
@@ -206,6 +233,8 @@ class AsyncClient:
             await self._ws.close()
         if self._session is not None:
             await self._session.close()
+        if self._nats is not None:
+            await self._nats.close()
         # External get() callers may still be committing a cache transaction.
         # Wait for its ordering lock rather than letting writes escape shutdown.
         async with self._lock:
@@ -225,18 +254,22 @@ class AsyncClient:
                 raise ValueError("key already subscribed")
             sub = _Subscription(callback, asyncio.Queue(maxsize=1))
             self._subscriptions[key] = sub
-            self._enqueue(sub, value)
+            self._enqueue(sub, value if self._nats is None else self._records.get(key, value))
             sub.worker = asyncio.create_task(self._dispatch(key, sub))
             self._generation += 1
             self._wake.set()
             ws = self._ws
             if self._watcher is None:
-                self._watcher = asyncio.create_task(self._watch())
+                watch = self._watch if self._nats is None else self._poll
+                self._watcher = asyncio.create_task(watch())
         if ws is not None:
             await ws.close()
 
     async def unsubscribe(self, key: Key) -> None:
-        await self._transport()
+        if self._nats is None:
+            await self._transport()
+        else:
+            self._check_loop()
         async with self._lock:
             sub = self._subscriptions.pop(key, None)
             if sub is None:
@@ -287,6 +320,34 @@ class AsyncClient:
                     await result
             except Exception as error:
                 self._report(error)
+
+    async def _poll(self) -> None:
+        assert self._nats is not None
+        while True:
+            self._wake.clear()
+            if not self._subscriptions:
+                await self._wake.wait()
+                continue
+            try:
+                await asyncio.wait_for(self._wake.wait(), self._nats.options.poll_interval)
+                continue
+            except asyncio.TimeoutError:
+                pass
+            for key, sub in tuple(self._subscriptions.items()):
+                if self._subscriptions.get(key) is not sub:
+                    continue
+                try:
+                    value = await self.get(key)
+                except NotFound as error:
+                    value = error.snapshot
+                except Unavailable:
+                    continue
+                except Closed:
+                    return
+                async with self._lock:
+                    if not self._closed and self._subscriptions.get(key) is sub:
+                        # A concurrent Get may have already accepted a newer snapshot.
+                        self._enqueue(sub, self._records.get(key, value))
 
     async def _watch(self) -> None:
         backoff = 0.5
@@ -355,7 +416,10 @@ class AsyncClient:
             backoff = min(30, backoff * 2)
 
     async def __aenter__(self) -> "AsyncClient":
-        await self._transport()
+        if self._nats is None:
+            await self._transport()
+        else:
+            self._check_loop()
         return self
 
     async def __aexit__(

@@ -28,6 +28,8 @@ type Options struct {
 	ReplicationWorker    *replication.Worker
 	ReplicationPublisher *replication.Publisher
 	ReadOnly             bool
+	DisableClientHTTP    bool
+	ClientNATSReady      func() bool
 }
 type Server struct {
 	hub              *syncer.Hub
@@ -90,11 +92,13 @@ func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error
 		}
 		r.GET("/api/replication/watch", s.replicate)
 	}
-	r.GET("/api/client/config", s.clientGet)
-	r.GET("/api/client/watch", s.watch)
+	if !options.DisableClientHTTP {
+		r.GET("/api/client/config", s.clientGet)
+		r.GET("/api/client/watch", s.watch)
+	}
 	r.GET("/health/live", func(c *gin.Context) { c.Status(200) })
 	r.GET("/health/ready", func(c *gin.Context) {
-		if s.hub == nil || !s.hub.Ready() {
+		if s.hub == nil || !s.hub.Ready() || (options.DisableClientHTTP && options.ClientNATSReady != nil && !options.ClientNATSReady()) {
 			c.Status(503)
 			return
 		}

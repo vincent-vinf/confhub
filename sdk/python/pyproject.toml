@@ -11,6 +11,7 @@ dependencies = ["aiohttp>=3.12,<4"]
 readme = "README.md"
 
 [project.optional-dependencies]
+nats = ["nats-py>=2.17,<3"]
 dev = ["mypy>=1.15,<2", "ruff>=0.11,<1", "coverage>=7.6,<8"]
 
 [tool.hatch.build.targets.wheel]
@@ -19,6 +20,10 @@ packages = ["src/confhub"]
 [tool.mypy]
 strict = true
 files = ["src/confhub"]
+
+[[tool.mypy.overrides]]
+module = ["nats.*"]
+ignore_missing_imports = true
 
 [tool.ruff]
 target-version = "py310"

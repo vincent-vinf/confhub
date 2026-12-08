@@ -4,7 +4,7 @@ SDK 只读取配置，不使用 admin 账号或 JWT。需要提前在控制台�
 
 ## Go
 
-独立模块位于 `sdk/go`，仅依赖 gorilla/websocket，不依赖服务端内部包。当前代码尚未推送或打版本标签，可在消费项目中本地接入：
+独立模块位于 `sdk/go`，要求 Go 1.23+，通过 gorilla/websocket 或 nats.go 连接，不依赖服务端内部包。当前代码尚未推送或打版本标签，可在消费项目中本地接入：
 
 ```sh
 go mod edit -require=github.com/vincent-vinf/confhub/sdk/go@v0.0.0
@@ -79,7 +79,7 @@ _ = err
 
 此接口合并初始读取与订阅注册，不需要先调用 `Get`；多地址故障切换仍可能产生多个 HTTP 请求。返回注册时的初始快照，后续通知可能在方法返回前开始执行。若应用需要依赖返回的初始内容处理通知，应在回调中等待初始内容完成初始化。替换失败保留原订阅；成功替换会取消原回调的 context，已经进入的原回调可能继续完成。传入 context 管理整个订阅生命周期，不应使用仅供一次读取的短超时 context。
 
-SDK 通过 WebSocket 推送及重连后的当前快照恢复状态，不执行 HTTP 定时轮询。每个订阅只有一个回调执行线程，网络连接与订阅取消由 SDK 统一管理。这些新增接口与选项当前仅用于 Go SDK，Python 接口保持原有行为。
+默认传输通过 WebSocket 推送及重连后的当前快照恢复状态，不执行 HTTP 定时轮询。每个订阅只有一个回调执行线程，网络连接与订阅取消由 SDK 统一管理。这些新增接口与选项当前仅用于 Go SDK，Python 接口保持原有行为。
 
 ## Python
 
@@ -148,13 +148,46 @@ asyncio.run(main())
 
 Python 不存在抛出 `NotFound`（带 `snapshot`），无服务器且无缓存抛出 `Unavailable`，关闭后抛出 `Closed`。异步缓存/回调异常可从 `AsyncClient.errors` 获取。
 
+## NATS mTLS
+
+服务端和 Broker 配置见 [部署指南](client-transport-security.md)。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、应用客户端证书与私钥，以及 Broker 分配的专用 inbox 前缀（此处为 `_INBOX.example_app`，对应发布权限 `confhub.client.v1.get.example_app`）。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。
+
+```go
+client, err := confhub.New(confhub.Options{
+    Addresses: []string{"tls://nats.example.internal:4222"},
+    NATS: &confhub.NATSOptions{
+        CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
+        InboxPrefix: "_INBOX.example_app",
+    },
+})
+```
+
+```sh
+python -m pip install './sdk/python[nats]'
+```
+
+```python
+from confhub import Client, NATSOptions
+
+with Client(
+    ["tls://nats.example.internal:4222"],
+    nats=NATSOptions(
+        ca_file="/run/certs/ca.crt", cert_file="/run/certs/app.crt",
+        key_file="/run/certs/app.key", inbox_prefix="_INBOX.example_app",
+    ),
+) as client:
+    ...
+```
+
+`AsyncClient` 使用同样的 `nats=` 参数。`Get`/`get()` 直接请求 NATS；`Subscribe`/`subscribe()` 按周期通过 NATS 重新读取已订阅的键并通知变化（默认 2 秒，可通过 `PollInterval` / `poll_interval` 调整），不使用 WebSocket，也不保证捕获每个中间版本。NATS 订阅不会作为 WebSocket 连接出现在管理控制台的在线客户端列表。
+
 ## 共同语义
 
 - 原文保持不变，返回实例 ID、配置键、流序号、编辑修订、版本、格式、命中规则和删除状态。来源 `online` / `memory` / `disk` 表示当前读取来自服务端或离线缓存。
 - 自动采集 `sys.ip` 和 `sys.hostname`，可在 `Tags` / `tags` 显式覆盖。多网卡、容器和 NAT 场景建议指定希望参与灰度路由的地址。
 - 同一客户端标签固定。切换标签请建立新客户端；缓存按规范化后的服务地址集合、标签及完整配置键隔离。地址应指向共享同一数据库的集群。
-- 每个客户端的订阅数量不设置固定上限，每个配置只有一个回调。首次订阅推送当前状态；重连后重新注册全部订阅。同一客户端最多一条有效 WebSocket 连接；新增或取消订阅会重建连接。
-- 正常服务故障先切换地址；全部失败后约 500ms 起指数退避，加随机抖动，最大 30s。使用服务端 Ping/Pong 检测断线。每个地址的 HTTP/握手时限默认为 2s。
+- 每个客户端的订阅数量不设置固定上限，每个配置只有一个回调。默认 WebSocket 模式首次订阅推送当前状态，重连后重新注册全部订阅；同一客户端最多一条有效 WebSocket 连接，新增或取消订阅会重建连接。
+- 默认 WebSocket 模式故障先切换地址；全部失败后约 500ms 起指数退避，加随机抖动，最大 30s，并使用服务端 Ping/Pong 检测断线。每个地址的 HTTP/握手时限默认为 2s。
 - 回调在有效版本、配置身份、命中规则、正文、格式或存在状态变化时触发。同名 beta 更新也触发回调；仅配置修订变化但当前客户端有效状态不变时不通知。快速变更或慢回调可能合并中间状态；保证收敛到最新状态，不提供每个历史版本的事件队列。
 - 按流序号及实例身份抵御晚到 HTTP/旧连接结果。beta 使用 `beta=true/version=0`，全量使用 `beta=false/version:N`；rule_id 仅表示匹配规则。beta 标识会保存到磁盘缓存，离线读取仍能识别。版本号不用于单独判断内容变化。明确删除立即清除正文及磁盘文件，保留内存删除水位；重建后的主版本 1 使用新身份。服务端和 Go/Python SDK 必须一同升级。
 - 获取总是先访问服务端，连接失败才回退缓存；明确的删除不会回退旧正文。首次启动断网且无缓存明确报错。返回的磁盘快照也建立排序水位，晚到的较旧在线查询不能覆盖它。

@@ -117,6 +117,8 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 
 ## 客户端读取
 
+以下 HTTP 拉取与 WebSocket 订阅默认启用，可通过 `CONFHUB_CLIENT_HTTP=false` 同时关闭，并使用独立的 [业务 NATS mTLS](client-transport-security.md) 通道。NATS 默认向 `confhub.client.v1.get.<app>` 请求 `{"key":{...},"tags":{...}}`，并在匹配的 `_INBOX.<app>.<唯一标识>` 接收按序分帧的同一有效快照：每帧首字节 `C` 表示仍有后续帧，`F` 表示结束，`E` 表示请求无效或服务不可用；`C` 和 `F` 的首字节后是 4 字节大端偏移量，再跟对应片段；客户端按偏移校验连续性。每帧最多 32 KiB（含头部）。删除也返回快照。NATS SDK 订阅按周期读取当前快照，不使用 WebSocket。
+
 `GET /api/client/config?namespace=public&group=DEFAULT_GROUP&name=service&tags=…`
 
 `namespace/group` 省略时采用 `public/DEFAULT_GROUP`。`tags` 为 URL 编码的 JSON 字符串映射，如 `{"sys.ip":"10.0.0.1","sys.hostname":"node-a","env":"gray"}`。服务器不鉴权；客户端标签仅用于路由。内置标签由 SDK 采集，连接来源地址不等同于 `sys.ip`。
@@ -161,7 +163,7 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 ## 健康、错误与静态目录
 
 - `/health/live`：进程响应返回 200。
-- `/health/ready`：数据库同步正常返回 200，否则 503；启动同步尚未完成时为 503。
+- `/health/ready`：数据库同步正常返回 200，否则 503；启动同步尚未完成时为 503。若业务客户端仅启用 NATS，responder 未接入 Broker 时也返回 503。
 - 管理端 400：校验、缺少确认、组织非空；401：认证失败；403：来源不符或权限不足；404：不存在；409：乐观锁冲突；500：内部故障。
 - 客户端同步不可用返回 503。连续数据库同步失败默认 2 秒后关闭已有会话，恢复时重建缓存和消费水位。
 - React 静态目录通过 flag/env 提供；页面路由可回退到 index.html，配置详情页中的 `.json`/`.yaml` 等名称同样支持直接访问与刷新。未知 API 和缺失资源返回 404。应用镜像在构建阶段生成并复制 React 页面，由 Go 直接提供。

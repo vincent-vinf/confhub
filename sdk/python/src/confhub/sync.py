@@ -9,6 +9,7 @@ from types import TracebackType
 from typing import Any, TypeVar
 
 from .client import AsyncClient, Callback
+from .nats import NATSOptions
 from .types import Closed, Key, Snapshot
 
 T = TypeVar("T")
@@ -22,8 +23,11 @@ class Client:
         tags: Mapping[str, str] | None = None,
         timeout: float = 2.0,
         cache_dir: str | os.PathLike[str] | None = None,
+        nats: NATSOptions | None = None,
     ) -> None:
-        self._client = AsyncClient(addresses, tags=tags, timeout=timeout, cache_dir=cache_dir)
+        self._client = AsyncClient(
+            addresses, tags=tags, timeout=timeout, cache_dir=cache_dir, nats=nats
+        )
         self._loop = asyncio.new_event_loop()
         self._closed = False
         self._guard = threading.RLock()

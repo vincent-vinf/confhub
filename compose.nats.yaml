@@ -1,0 +1,24 @@
+# Overlay for standalone Compose with an existing mTLS NATS broker.
+x-nats: &nats
+  environment:
+    CONFHUB_CLIENT_HTTP: ${CONFHUB_CLIENT_HTTP:-false}
+    CONFHUB_CLIENT_NATS: "true"
+    CONFHUB_CLIENT_NATS_URL: ${CONFHUB_CLIENT_NATS_URL:?set the TLS business NATS URLs}
+    CONFHUB_CLIENT_NATS_SUBJECT: ${CONFHUB_CLIENT_NATS_SUBJECT:-confhub.client.v1.get}
+    CONFHUB_CLIENT_NATS_CA_FILE: /run/confhub-nats/ca.crt
+    CONFHUB_CLIENT_NATS_CERT_FILE: /run/confhub-nats/client.crt
+    CONFHUB_CLIENT_NATS_KEY_FILE: /run/confhub-nats/client.key
+  volumes:
+    - type: bind
+      source: ${CONFHUB_CLIENT_NATS_CERT_DIR:-./data/nats-confhub}
+      target: /run/confhub-nats
+      read_only: true
+      bind:
+        create_host_path: false
+services:
+  app:
+    <<: *nats
+  app2:
+    <<: *nats
+  app3:
+    <<: *nats

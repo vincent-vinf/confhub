@@ -1,6 +1,6 @@
 # 多用户与管理权限
 
-权限覆盖控制台及 `/api/admin` 管理 API。客户端 HTTP GET 和 WebSocket 保持无需鉴权，用户授权不约束 SDK 的有效配置读取。客户端凭据与订阅鉴权留待单独实现。
+权限覆盖控制台及 `/api/admin` 管理 API。默认的客户端 HTTP GET 和 WebSocket 不鉴权，管理用户授权不约束 SDK 的有效配置读取。需要认证客户端时可关闭业务 HTTP 并使用 [NATS mTLS 与 Broker subject 授权](client-transport-security.md)；它不按管理账号配置的命名空间权限逐配置授权。
 
 ## 授权模型
 

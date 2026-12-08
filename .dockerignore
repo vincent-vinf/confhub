@@ -12,6 +12,7 @@ dist
 log
 storage
 /data/
+/tls/
 tmp
 *.log
 coverage.out

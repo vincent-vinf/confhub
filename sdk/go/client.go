@@ -22,6 +22,8 @@ type Options struct {
 	Timeout   time.Duration
 	// CacheDir enables private, atomic disk snapshots. Empty disables persistence.
 	CacheDir string
+	// NATS selects NATS instead of HTTP and WebSocket. Addresses must then be tls:// broker URLs.
+	NATS *NATSOptions
 }
 
 type Client struct {
@@ -30,6 +32,7 @@ type Client struct {
 	timeout        time.Duration
 	http           *http.Client
 	ownedTransport *http.Transport
+	nats           *natsTransport
 	mu             sync.Mutex
 	closed         bool
 	ctx            context.Context
@@ -58,7 +61,18 @@ func New(options Options) (*Client, error) {
 	}
 	addresses := make([]string, 0, len(options.Addresses))
 	for _, address := range options.Addresses {
+		if options.NATS != nil {
+			address, err := natsAddress(address)
+			if err != nil {
+				return nil, err
+			}
+			addresses = append(addresses, address)
+			continue
+		}
 		parsed, err := url.Parse(address)
+		if err == nil && (parsed.Scheme == "tls" || parsed.Scheme == "nats") {
+			return nil, fmt.Errorf("confhub: NATS broker addresses require Options.NATS and explicit tls:// URLs")
+		}
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return nil, fmt.Errorf("confhub: invalid server address")
 		}
@@ -81,19 +95,33 @@ func New(options Options) (*Client, error) {
 	}
 	raw, _ := json.Marshal(tags)
 	ctx, cancel := context.WithCancel(context.Background())
-	transport := http.DefaultTransport
-	var ownedTransport *http.Transport
-	if standard, ok := transport.(*http.Transport); ok {
-		ownedTransport = standard.Clone()
-		transport = ownedTransport
+	client := &Client{addresses: addresses, tags: string(raw), timeout: options.Timeout, ctx: ctx, cancel: cancel, records: map[Key]Snapshot{}, errors: make(chan error, 1), subscriptions: map[Key]*subscription{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	if options.NATS != nil {
+		transport, err := connectNATS(ctx, addresses, options.Timeout, *options.NATS)
+		if err != nil {
+			cancel()
+			return nil, err
+		}
+		client.nats = transport
+	} else {
+		transport := http.DefaultTransport
+		if standard, ok := transport.(*http.Transport); ok {
+			client.ownedTransport = standard.Clone()
+			transport = client.ownedTransport
+		}
+		client.http = &http.Client{Transport: transport}
 	}
-	client := &Client{addresses: addresses, tags: string(raw), timeout: options.Timeout, http: &http.Client{Transport: transport}, ownedTransport: ownedTransport, ctx: ctx, cancel: cancel, records: map[Key]Snapshot{}, errors: make(chan error, 1), subscriptions: map[Key]*subscription{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	if err := client.initCache(options.CacheDir); err != nil {
 		cancel()
+		if client.nats != nil {
+			client.nats.conn.Close()
+		}
 		return nil, err
 	}
-	client.wg.Add(1)
-	go func() { defer client.wg.Done(); client.watch() }()
+	if client.nats == nil {
+		client.wg.Add(1)
+		go func() { defer client.wg.Done(); client.watch() }()
+	}
 	return client, nil
 }
 
@@ -135,6 +163,38 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
+	var snapshot Snapshot
+	var ok bool
+	if c.nats != nil {
+		requestCtx, finish := context.WithTimeout(operation, c.timeout)
+		snapshot, ok = c.nats.get(requestCtx, key, c.tags)
+		finish()
+	} else {
+		snapshot, ok = c.getHTTP(operation, key)
+	}
+	if err = ctx.Err(); err != nil {
+		return Snapshot{}, err
+	}
+	if c.ctx.Err() != nil {
+		return Snapshot{}, ErrClosed
+	}
+	if !ok {
+		return c.cached(key)
+	}
+	c.mu.Lock()
+	if c.closed || c.ctx.Err() != nil {
+		c.mu.Unlock()
+		return Snapshot{}, ErrClosed
+	}
+	snapshot = c.applyLocked(snapshot)
+	c.mu.Unlock()
+	if snapshot.Deleted {
+		return snapshot, ErrNotFound
+	}
+	return snapshot, nil
+}
+
+func (c *Client) getHTTP(operation context.Context, key Key) (Snapshot, bool) {
 	for _, address := range c.addresses {
 		requestCtx, finish := context.WithTimeout(operation, c.timeout)
 		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, c.endpoint(address, "/api/client/config", &key), nil)
@@ -154,28 +214,9 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 		if decodeErr != nil || !snapshot.valid(key) || (response.StatusCode != 200 && response.StatusCode != 404) || (response.StatusCode == 404) != snapshot.Deleted {
 			continue
 		}
-		if err = ctx.Err(); err != nil {
-			return Snapshot{}, err
-		}
-		c.mu.Lock()
-		if c.closed || c.ctx.Err() != nil {
-			c.mu.Unlock()
-			return Snapshot{}, ErrClosed
-		}
-		snapshot = c.applyLocked(snapshot)
-		c.mu.Unlock()
-		if snapshot.Deleted {
-			return snapshot, ErrNotFound
-		}
-		return snapshot, nil
+		return snapshot, true
 	}
-	if err = ctx.Err(); err != nil {
-		return Snapshot{}, err
-	}
-	if c.ctx.Err() != nil {
-		return Snapshot{}, ErrClosed
-	}
-	return c.cached(key)
+	return Snapshot{}, false
 }
 
 // Errors reports the latest asynchronous persistence or callback error. It is
@@ -203,6 +244,9 @@ func (c *Client) Stop() {
 			}
 			c.resetLocked()
 			c.mu.Unlock()
+			if c.nats != nil {
+				c.nats.conn.Close()
+			}
 			if c.ownedTransport != nil {
 				c.ownedTransport.CloseIdleConnections()
 			}

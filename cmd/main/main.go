@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/replication"
 	"github.com/vincent-vinf/confhub/internal/replication/transport"
 	"github.com/vincent-vinf/confhub/internal/server"
@@ -34,6 +36,20 @@ func run() error {
 	options, err := settings.FromEnvironment(os.Args[1:])
 	if err != nil {
 		return err
+	}
+	var consoleTLS *tls.Config
+	var clientNATS *clientnats.Service
+	if !options.Migrate {
+		if options.ClientNATS {
+			clientNATS, err = clientnats.New(options.ClientNATSOptions)
+			if err != nil {
+				return err
+			}
+		}
+		consoleTLS, err = loadHTTPS(options.HTTPS)
+		if err != nil {
+			return err
+		}
 	}
 	if !options.ReadOnly {
 		if err = storage.Migrate(options.Database, options.DSN, !options.Migrate); err != nil {
@@ -80,7 +96,10 @@ func run() error {
 		worker = replication.NewWorker(store, dial, options.ReplicationLease, options.ReplicationStandbyInterval)
 	}
 	hub := syncer.New(source, syncer.Options{PollInterval: options.PollInterval, FailureTimeout: options.SyncFailureTimeout, CacheBytes: options.CacheBytes})
-	serverOptions := server.Options{JWTSecret: options.JWTSecret, JWTExpiry: options.JWTExpiry, CookieSecure: options.CookieSecure, StaticDir: options.StaticDir, ReadOnly: options.ReadOnly, Edge: options.Role == "edge", Context: ctx, ReplicationWorker: worker, ReplicationPublisher: publisher}
+	serverOptions := server.Options{JWTSecret: options.JWTSecret, JWTExpiry: options.JWTExpiry, CookieSecure: options.CookieSecure || consoleTLS != nil, StaticDir: options.StaticDir, ReadOnly: options.ReadOnly, Edge: options.Role == "edge", Context: ctx, ReplicationWorker: worker, ReplicationPublisher: publisher, DisableClientHTTP: !options.ClientHTTP}
+	if clientNATS != nil {
+		serverOptions.ClientNATSReady = clientNATS.Ready
+	}
 	if options.Role == "cloud" && options.ReplicationTransport == "websocket" {
 		serverOptions.ReplicationToken = options.ReplicationToken
 	}
@@ -91,6 +110,9 @@ func run() error {
 	var workers sync.WaitGroup
 	workers.Add(1)
 	go func() { defer workers.Done(); hub.Run(ctx) }()
+	if clientNATS != nil {
+		workers.Go(func() { clientNATS.Run(ctx, app.ClientConfig) })
+	}
 	if !options.ReadOnly {
 		workers.Add(2)
 		go func() { defer workers.Done(); app.RunPresence(ctx) }()
@@ -125,10 +147,16 @@ func run() error {
 			}
 		}()
 	}
-	httpServer := &http.Server{Addr: options.Listen, Handler: app.Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
+	httpServer := &http.Server{Addr: options.Listen, Handler: app.Handler(), TLSConfig: consoleTLS, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
 	result := make(chan error, 1)
-	go func() { result <- httpServer.ListenAndServe() }()
-	slog.Info("service started", "version", version, "listen", options.Listen, "database", options.Database, "role", options.Role, "read_only", options.ReadOnly)
+	go func() {
+		if consoleTLS != nil {
+			result <- httpServer.ListenAndServeTLS("", "")
+		} else {
+			result <- httpServer.ListenAndServe()
+		}
+	}()
+	slog.Info("service started", "version", version, "listen", options.Listen, "database", options.Database, "role", options.Role, "read_only", options.ReadOnly, "https", consoleTLS != nil, "client_http", options.ClientHTTP, "client_nats", options.ClientNATS)
 	select {
 	case <-ctx.Done():
 	case err = <-result:
