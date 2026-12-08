@@ -1,26 +1,11 @@
-# Example for a dedicated business-config broker. Mount its certs read-only.
+# Example dedicated business-config broker with mandatory client certificates.
+# Authorization is enforced by ConfHub from the client account credentials in
+# each request, not by NATS subject permissions. Keep this broker on a private
+# network: any certificate signed by this CA may publish or subscribe.
 port: 4222
 tls {
   cert_file: "/etc/nats/tls/server.crt"
   key_file: "/etc/nats/tls/server.key"
   ca_file: "/etc/nats/tls/ca.crt"
-  verify_and_map: true
-}
-
-authorization {
-  users: [
-    # These users must match the email SAN in the corresponding client cert.
-    {user: "confhub@config.example", permissions: {
-      subscribe: ["confhub.client.v1.get.*"]
-      publish: ["_INBOX.example_app.*", "_INBOX.another_app.*"]
-    }},
-    {user: "example-app@config.example", permissions: {
-      publish: ["confhub.client.v1.get.example_app"]
-      subscribe: ["_INBOX.example_app.*"]
-    }},
-    {user: "another-app@config.example", permissions: {
-      publish: ["confhub.client.v1.get.another_app"]
-      subscribe: ["_INBOX.another_app.*"]
-    }}
-  ]
+  verify: true
 }

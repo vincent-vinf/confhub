@@ -15,10 +15,9 @@ func TestClientTransportSwitches(t *testing.T) {
 	env["CONFHUB_CLIENT_HTTP"] = "false"
 	env["CONFHUB_CLIENT_NATS"] = "true"
 	env["CONFHUB_CLIENT_NATS_URL"] = "tls://broker:4222"
-	env["CONFHUB_CLIENT_AUTH"] = "off"
 	secure, err := Parse(nil, read)
-	if err != nil || secure.ClientHTTP || !secure.ClientNATS || secure.ClientNATSOptions.URL != "tls://broker:4222" {
-		t.Fatalf("unexpected NATS-only configuration: %t/%t %v", secure.ClientHTTP, secure.ClientNATS, err)
+	if err != nil || secure.ClientHTTP || !secure.ClientNATS || secure.ClientNATSOptions.URL != "tls://broker:4222" || secure.ClientAuth != "required" {
+		t.Fatalf("unexpected NATS-only configuration: %t/%t/%s %v", secure.ClientHTTP, secure.ClientNATS, secure.ClientAuth, err)
 	}
 	if _, err := Parse([]string{"--client-nats=typo"}, read); err == nil {
 		t.Fatal("accepted an invalid transport switch")

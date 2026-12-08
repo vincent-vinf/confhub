@@ -30,7 +30,7 @@ cp "$work"/{ca.crt,server.crt,server.key} "$work/broker/"
 chmod 0444 "$work/broker"/{ca.crt,server.crt}
 container=$(docker run -d --user "$(id -u):$(id -g)" -p 127.0.0.1::4222 \
   --mount "type=bind,src=$work/broker,dst=/etc/nats/tls,readonly" \
-  --mount "type=bind,src=$PWD/deploy/nats-client.conf.example,dst=/etc/nats/business.conf,readonly" \
+  --mount "type=bind,src=$PWD/deploy/nats-acl.conf.example,dst=/etc/nats/business.conf,readonly" \
   "${CONFHUB_TEST_CLIENT_NATS_IMAGE:-registry.cn-hangzhou.aliyuncs.com/public-library/nats:2.12.7}" \
   -c /etc/nats/business.conf)
 export CONFHUB_TEST_CLIENT_NATS_URL="tls://$(docker port "$container" 4222/tcp)"

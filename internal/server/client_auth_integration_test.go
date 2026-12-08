@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
 
+	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/config"
 	"github.com/vincent-vinf/confhub/internal/server"
 	"github.com/vincent-vinf/confhub/internal/storage"
@@ -252,5 +254,54 @@ func TestClientPermissionsApplyToWebSocketSubscriptions(t *testing.T) {
 		t.Fatal("denied subscription remained open")
 	} else if closeError, ok := err.(*websocket.CloseError); !ok || closeError.Code != websocket.ClosePolicyViolation {
 		t.Fatalf("unexpected close: %v", err)
+	}
+}
+
+func TestClientNATSUsesConsoleCredentialsAndGrants(t *testing.T) {
+	store := testutil.Store(t)
+	ctx := context.Background()
+	for _, namespace := range []string{"dev", "prod"} {
+		if err := store.CreateNamespace(ctx, namespace); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreateGroup(ctx, namespace, "apps"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.Save(ctx, config.Key{Namespace: namespace, Group: "apps", Name: "app"}, config.Edit{Content: namespace, Format: "text"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.CreateUser(ctx, "reader", "reader-password", storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "dev", Group: "apps", Access: "read"}}}); err != nil {
+		t.Fatal(err)
+	}
+	dev := config.Key{Namespace: "dev", Group: "apps", Name: "app"}
+	prod := config.Key{Namespace: "prod", Group: "apps", Name: "app"}
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		username string
+		password string
+		key      config.Key
+		wantErr  error
+		content  string
+	}{
+		{"required anonymous", server.ClientAuthRequired, "", "", dev, clientnats.ErrUnauthorized, ""},
+		{"required wrong password", server.ClientAuthRequired, "reader", "wrong", dev, clientnats.ErrUnauthorized, ""},
+		{"required allowed", server.ClientAuthRequired, "reader", "reader-password", dev, nil, "dev"},
+		{"required denied namespace", server.ClientAuthRequired, "reader", "reader-password", prod, clientnats.ErrForbidden, ""},
+		{"optional anonymous", server.ClientAuthOptional, "", "", dev, nil, "dev"},
+		{"optional bad credentials", server.ClientAuthOptional, "reader", "wrong", dev, clientnats.ErrUnauthorized, ""},
+		{"off ignores credentials", server.ClientAuthOff, "reader", "wrong", prod, nil, "prod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app, err := server.New(store, nil, server.Options{JWTSecret: clientAuthSecret, JWTExpiry: time.Hour, ClientAuth: tc.mode, ClientUserCacheTTL: time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := app.ClientNATSConfig(ctx, tc.key, nil, tc.username, tc.password)
+			if !errors.Is(err, tc.wantErr) || value.Content != tc.content {
+				t.Fatalf("value=%q error=%v, want content=%q error=%v", value.Content, err, tc.content, tc.wantErr)
+			}
+		})
 	}
 }

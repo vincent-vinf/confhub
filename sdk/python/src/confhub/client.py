@@ -72,8 +72,6 @@ class AsyncClient:
             raise ValueError("account and username must match")
         if bool(name) != bool(password):
             raise ValueError("username and password must be provided together")
-        if name and nats is not None:
-            raise ValueError("client credentials require the HTTP/WebSocket transport")
         if nats is not None:
             validate_addresses(addresses)
         else:
@@ -99,7 +97,10 @@ class AsyncClient:
         ):
             raise ValueError("invalid routing tags")
         self._addresses = tuple(address.rstrip("/") for address in addresses)
-        self._nats = NATSTransport(self._addresses, nats, timeout) if nats is not None else None
+        credentials = (name, password) if name else None
+        self._nats = (
+            NATSTransport(self._addresses, nats, timeout, credentials) if nats is not None else None
+        )
         self._tags = json.dumps(context, sort_keys=True, ensure_ascii=False)
         self._timeout = timeout
         self._session: aiohttp.ClientSession | None = None
@@ -110,7 +111,13 @@ class AsyncClient:
         if self._nats is not None:
             options = self._nats.options
             identity = json.dumps(
-                ["nats", options.subject, options.inbox_prefix, self._nats.cert_fingerprint]
+                [
+                    "nats",
+                    options.subject,
+                    options.inbox_prefix,
+                    self._nats.cert_fingerprint,
+                    name,
+                ]
             )
             cache_scope = (*cache_scope, identity)
         self._disk = DiskCache(cache_dir, cache_scope, self._tags)
@@ -121,7 +128,7 @@ class AsyncClient:
         self._watcher: asyncio.Task[None] | None = None
         self._generation = 0
         self._wake = asyncio.Event()
-        self._credentials = (name, password) if name else None
+        self._credentials = credentials
         self._token = ""
         self._token_expires = 0.0
         self._auth_lock = asyncio.Lock()
@@ -427,6 +434,9 @@ class AsyncClient:
                 except NotFound as error:
                     value = error.snapshot
                 except Unavailable:
+                    continue
+                except (Unauthorized, Forbidden) as error:
+                    self._report(error)
                     continue
                 except Closed:
                     return

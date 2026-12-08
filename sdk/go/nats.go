@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -49,6 +50,8 @@ type natsTransport struct {
 	conn        *nats.Conn
 	inboxPrefix string
 	subject     string
+	username    string
+	password    string
 	// Fingerprint the leaf DER rather than the file path or PEM encoding.
 	certFingerprint string
 	pollInterval    time.Duration
@@ -146,74 +149,82 @@ func connectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 	}, nil
 }
 
-func (t *natsTransport) get(ctx context.Context, key Key, tags string) (Snapshot, bool) {
+func (t *natsTransport) get(ctx context.Context, key Key, tags string) (Snapshot, error) {
 	if ctx.Err() != nil || !t.conn.IsConnected() {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
 	request, err := json.Marshal(struct {
-		Key  Key             `json:"key"`
-		Tags json.RawMessage `json:"tags"`
-	}{key, json.RawMessage(tags)})
+		Key      Key             `json:"key"`
+		Tags     json.RawMessage `json:"tags"`
+		Username string          `json:"username,omitempty"`
+		Password string          `json:"password,omitempty"`
+	}{key, json.RawMessage(tags), t.username, t.password})
 	if err != nil {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
 	inbox := t.conn.NewInbox()
 	if len(inbox) > maxNATSReplyBytes {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
 	sub, err := t.conn.SubscribeSync(inbox)
 	if err != nil {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
 	defer sub.Unsubscribe()
 	if sub.SetPendingLimits(8192, 2*maxWireBytes) != nil {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
 	// SUB and PUB are transmitted in that order on the connection. A single
 	// Request would unsubscribe after the first chunk.
 	if err := t.conn.PublishRequest(t.subject, inbox, request); err != nil {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
-	snapshot, ok := receiveNATSSnapshot(ctx, key, sub.NextMsgWithContext)
-	if !ok {
-		return Snapshot{}, false
+	snapshot, err := receiveNATSSnapshot(ctx, key, sub.NextMsgWithContext)
+	if err != nil {
+		return Snapshot{}, err
 	}
 	// A slow consumer can drop a chunk and later receive a final marker.
 	// Never accept the remaining bytes, even if they still parse as JSON.
 	if dropped, err := sub.Dropped(); err != nil || dropped != 0 {
-		return Snapshot{}, false
+		return Snapshot{}, ErrUnavailable
 	}
-	return snapshot, true
+	return snapshot, nil
 }
 
-func receiveNATSSnapshot(ctx context.Context, key Key, next func(context.Context) (*nats.Msg, error)) (Snapshot, bool) {
+func receiveNATSSnapshot(ctx context.Context, key Key, next func(context.Context) (*nats.Msg, error)) (Snapshot, error) {
 	var raw []byte
 	for {
 		if ctx.Err() != nil {
-			return Snapshot{}, false
+			return Snapshot{}, ErrUnavailable
 		}
 		msg, err := next(ctx) // Also returns ErrNoResponders for a broker 503.
 		if err != nil || len(msg.Data) == 0 || len(msg.Data) > maxNATSChunkBytes {
-			return Snapshot{}, false
+			return Snapshot{}, ErrUnavailable
 		}
 		marker := msg.Data[0]
+		if marker == 'A' {
+			return Snapshot{}, ErrUnauthorized
+		}
+		if marker == 'D' {
+			return Snapshot{}, ErrForbidden
+		}
 		// E is a single-byte unavailable reply, not a tombstone. Invalid frames
 		// also fail the pull so Get may use an existing cached snapshot.
 		if (marker != 'C' && marker != 'F') || len(msg.Data) < natsFrameHeader {
-			return Snapshot{}, false
+			return Snapshot{}, ErrUnavailable
 		}
 		offset := binary.BigEndian.Uint32(msg.Data[1:natsFrameHeader])
 		chunk := msg.Data[natsFrameHeader:]
 		if offset != uint32(len(raw)) || len(chunk) > maxWireBytes-len(raw) || (marker == 'C' && len(chunk) == 0) {
-			return Snapshot{}, false
+			return Snapshot{}, ErrUnavailable
 		}
 		raw = append(raw, chunk...)
 		if marker == 'F' {
 			var snapshot Snapshot
 			if json.Unmarshal(raw, &snapshot) != nil || !snapshot.valid(key) {
-				return Snapshot{}, false
+				return Snapshot{}, ErrUnavailable
 			}
-			return snapshot, true
+			return snapshot, nil
 		}
 	}
 }
@@ -229,6 +240,9 @@ func (c *Client) pollNATS(key Key, sub *subscription) {
 		case <-ticker.C:
 			value, err := c.Get(sub.ctx, key)
 			if err != nil && err != ErrNotFound {
+				if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden) {
+					c.report(err)
+				}
 				continue
 			}
 			c.mu.Lock()

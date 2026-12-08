@@ -106,8 +106,8 @@ func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error
 		}
 		r.GET("/api/replication/watch", s.replicate)
 	}
+	r.POST("/api/client/login", s.clientLogin)
 	if !options.DisableClientHTTP {
-		r.POST("/api/client/login", s.clientLogin)
 		r.GET("/api/client/config", s.clientAuthenticate, s.clientGet)
 		r.GET("/api/client/watch", s.clientAuthenticate, s.watch)
 	}

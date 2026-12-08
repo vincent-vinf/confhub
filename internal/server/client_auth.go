@@ -16,6 +16,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/config"
 	"github.com/vincent-vinf/confhub/internal/storage"
 )
@@ -345,4 +346,40 @@ func clientExpiry(c *gin.Context) time.Time {
 func (s *Server) clientAllowed(c *gin.Context, namespace, group string) bool {
 	user, ok := clientIdentity(c)
 	return !ok || user.Allows("config.read", namespace, group)
+}
+
+// clientRequestUser applies the configured authentication mode to one request
+// that carries credentials directly (currently the NATS transport). HTTP
+// requests authenticate through clientAuthenticate middleware instead.
+func (s *Server) clientRequestUser(ctx context.Context, username, password string) (storage.User, bool, error) {
+	if s.options.ClientAuth == "" || s.options.ClientAuth == ClientAuthOff {
+		return storage.User{}, false, nil
+	}
+	if username == "" && password == "" && s.options.ClientAuth == ClientAuthOptional {
+		return storage.User{}, false, nil
+	}
+	if username == "" || password == "" || len(username) > 64 || len(password) > 72 {
+		return storage.User{}, false, clientnats.ErrUnauthorized
+	}
+	user, err := s.clientCredentials.authenticate(ctx, s.store, username, password)
+	if err != nil {
+		if errors.Is(err, storage.ErrUnauthorized) {
+			return storage.User{}, false, clientnats.ErrUnauthorized
+		}
+		return storage.User{}, false, err
+	}
+	return user, true, nil
+}
+
+// ClientNATSConfig resolves a NATS request and enforces the same account grants
+// as an HTTP read. Authentication is independent of the transport switch.
+func (s *Server) ClientNATSConfig(ctx context.Context, key config.Key, tags map[string]string, username, password string) (config.Effective, error) {
+	user, authenticated, err := s.clientRequestUser(ctx, username, password)
+	if err != nil {
+		return config.Effective{}, err
+	}
+	if authenticated && !user.Allows("config.read", key.Namespace, key.Group) {
+		return config.Effective{}, clientnats.ErrForbidden
+	}
+	return s.ClientConfig(ctx, key, tags)
 }

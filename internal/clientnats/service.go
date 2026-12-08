@@ -37,6 +37,11 @@ const (
 var (
 	requestSubject = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$`)
 	replySubject   = regexp.MustCompile(`^_INBOX\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	// ErrUnauthorized and ErrForbidden let the responder distinguish missing or
+	// rejected credentials from an unavailable service. HTTP uses its own
+	// status codes; NATS encodes these as short reply markers.
+	ErrUnauthorized = errors.New("client authentication required")
+	ErrForbidden    = errors.New("configuration access denied")
 )
 
 type Options struct {
@@ -44,7 +49,10 @@ type Options struct {
 	CAFile, CertFile, KeyFile string
 }
 
-type Resolve func(context.Context, config.Key, map[string]string) (config.Effective, error)
+// Resolve receives the request credentials when client authentication is
+// enabled. Empty credentials mean the request is anonymous; the resolver
+// decides whether the configured authentication mode allows that.
+type Resolve func(context.Context, config.Key, map[string]string, string, string) (config.Effective, error)
 
 type Service struct {
 	servers, subject string
@@ -175,23 +183,32 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 
 func respond(ctx context.Context, msg *nats.Msg, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
 	var request struct {
-		Key  config.Key        `json:"key"`
-		Tags map[string]string `json:"tags"`
+		Key      config.Key        `json:"key"`
+		Tags     map[string]string `json:"tags"`
+		Username string            `json:"username"`
+		Password string            `json:"password"`
 	}
-	fail := func() { _ = publish(msg.Reply, []byte{'E'}) }
+	fail := func(marker byte) { _ = publish(msg.Reply, []byte{marker}) }
 	if len(msg.Data) > maxRequest || json.Unmarshal(msg.Data, &request) != nil {
-		fail()
+		fail('E')
 		return
 	}
-	value, err := resolve(ctx, request.Key, request.Tags)
+	value, err := resolve(ctx, request.Key, request.Tags, request.Username, request.Password)
 	if err != nil {
-		fail()
+		switch {
+		case errors.Is(err, ErrUnauthorized):
+			fail('A')
+		case errors.Is(err, ErrForbidden):
+			fail('D')
+		default:
+			fail('E')
+		}
 		return
 	}
 	payload, err := json.Marshal(value)
 	frameSize := int(min(brokerMax, maxFrame)) - frameHeader
 	if err != nil || len(payload) > maxPayload || frameSize < 1 {
-		fail()
+		fail('E')
 		return
 	}
 	for offset := 0; offset < len(payload) && ctx.Err() == nil; {

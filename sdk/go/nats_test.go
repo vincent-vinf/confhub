@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,7 @@ func TestNATSCacheIsolation(t *testing.T) {
 		func(n *natsTransport) { n.subject = "custom.get" },
 		func(n *natsTransport) { n.inboxPrefix = "_INBOX.other-app" },
 		func(n *natsTransport) { n.certFingerprint = digest([]byte("cert B")) },
+		func(n *natsTransport) { n.username = "other-user" },
 	} {
 		changed := baseline
 		change(&changed)
@@ -129,30 +131,32 @@ func TestReceiveNATSSnapshot(t *testing.T) {
 		tooMuchData[i] = testNATSFrame('C', i*len(full), full)
 	}
 	for _, tc := range []struct {
-		name   string
-		chunks [][]byte
-		end    error
-		want   Snapshot
-		ok     bool
+		name    string
+		chunks  [][]byte
+		end     error
+		want    Snapshot
+		wantErr error
 	}{
-		{"ordered chunks", chunks, nil, want, true},
-		{"tombstone", [][]byte{testNATSFrame('F', 0, tombstone)}, nil, deleted, true},
-		{"unavailable", [][]byte{[]byte("E")}, nil, Snapshot{}, false},
-		{"no responders", nil, nats.ErrNoResponders, Snapshot{}, false},
-		{"timeout before final", chunks[:len(chunks)-1], context.DeadlineExceeded, Snapshot{}, false},
-		{"unknown marker", [][]byte{testNATSFrame('X', 0, tombstone)}, nil, Snapshot{}, false},
-		{"missing offset", [][]byte{[]byte("F{}")}, nil, Snapshot{}, false},
-		{"nonzero first offset", [][]byte{testNATSFrame('F', 1, tombstone)}, nil, Snapshot{}, false},
-		{"duplicate frame", [][]byte{chunks[0], chunks[0]}, nil, Snapshot{}, false},
-		{"reordered frames", [][]byte{chunks[0], chunks[2], chunks[1]}, nil, Snapshot{}, false},
-		{"gap before final", [][]byte{testNATSFrame('C', 0, tombstone[:mid]), testNATSFrame('F', mid+1, tombstone[mid:])}, nil, Snapshot{}, false},
-		{"empty continuation", [][]byte{testNATSFrame('C', 0, nil)}, nil, Snapshot{}, false},
-		{"bad JSON", [][]byte{testNATSFrame('F', 0, []byte("{}{}"))}, nil, Snapshot{}, false},
-		{"oversize chunk", [][]byte{testNATSFrame('F', 0, oversize)}, nil, Snapshot{}, false},
-		{"oversize stream", tooMuchData, nil, Snapshot{}, false},
+		{"ordered chunks", chunks, nil, want, nil},
+		{"tombstone", [][]byte{testNATSFrame('F', 0, tombstone)}, nil, deleted, nil},
+		{"unavailable", [][]byte{[]byte("E")}, nil, Snapshot{}, ErrUnavailable},
+		{"unauthorized", [][]byte{[]byte("A")}, nil, Snapshot{}, ErrUnauthorized},
+		{"forbidden", [][]byte{[]byte("D")}, nil, Snapshot{}, ErrForbidden},
+		{"no responders", nil, nats.ErrNoResponders, Snapshot{}, ErrUnavailable},
+		{"timeout before final", chunks[:len(chunks)-1], context.DeadlineExceeded, Snapshot{}, ErrUnavailable},
+		{"unknown marker", [][]byte{testNATSFrame('X', 0, tombstone)}, nil, Snapshot{}, ErrUnavailable},
+		{"missing offset", [][]byte{[]byte("F{}")}, nil, Snapshot{}, ErrUnavailable},
+		{"nonzero first offset", [][]byte{testNATSFrame('F', 1, tombstone)}, nil, Snapshot{}, ErrUnavailable},
+		{"duplicate frame", [][]byte{chunks[0], chunks[0]}, nil, Snapshot{}, ErrUnavailable},
+		{"reordered frames", [][]byte{chunks[0], chunks[2], chunks[1]}, nil, Snapshot{}, ErrUnavailable},
+		{"gap before final", [][]byte{testNATSFrame('C', 0, tombstone[:mid]), testNATSFrame('F', mid+1, tombstone[mid:])}, nil, Snapshot{}, ErrUnavailable},
+		{"empty continuation", [][]byte{testNATSFrame('C', 0, nil)}, nil, Snapshot{}, ErrUnavailable},
+		{"bad JSON", [][]byte{testNATSFrame('F', 0, []byte("{}{}"))}, nil, Snapshot{}, ErrUnavailable},
+		{"oversize chunk", [][]byte{testNATSFrame('F', 0, oversize)}, nil, Snapshot{}, ErrUnavailable},
+		{"oversize stream", tooMuchData, nil, Snapshot{}, ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok := receiveNATSSnapshot(context.Background(), key, func(context.Context) (*nats.Msg, error) {
+			got, err := receiveNATSSnapshot(context.Background(), key, func(context.Context) (*nats.Msg, error) {
 				if len(tc.chunks) == 0 {
 					if tc.end == nil {
 						t.Fatal("read past the end of the response")
@@ -163,8 +167,8 @@ func TestReceiveNATSSnapshot(t *testing.T) {
 				tc.chunks = tc.chunks[1:]
 				return msg, nil
 			})
-			if ok != tc.ok || got != tc.want {
-				t.Errorf("receive result mismatch: ok=%v, sequence=%d, content bytes=%d", ok, got.Sequence, len(got.Content))
+			if !errors.Is(err, tc.wantErr) || got != tc.want {
+				t.Errorf("receive result mismatch: error=%v, sequence=%d, content bytes=%d", err, got.Sequence, len(got.Content))
 			}
 		})
 	}

@@ -78,9 +78,6 @@ func New(options Options) (*Client, error) {
 	if (username == "") != (options.Password == "") {
 		return nil, fmt.Errorf("confhub: username and password must be provided together")
 	}
-	if username != "" && options.NATS != nil {
-		return nil, fmt.Errorf("confhub: client credentials require the HTTP/WebSocket transport")
-	}
 	addresses := make([]string, 0, len(options.Addresses))
 	for _, address := range options.Addresses {
 		if options.NATS != nil {
@@ -128,6 +125,9 @@ func New(options Options) (*Client, error) {
 			return nil, err
 		}
 		client.nats = transport
+		if client.credentials != nil {
+			transport.username, transport.password = client.credentials.username, client.credentials.password
+		}
 	} else {
 		transport := http.DefaultTransport
 		if standard, ok := transport.(*http.Transport); ok {
@@ -189,12 +189,18 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
 	var snapshot Snapshot
-	var ok bool
 	if c.nats != nil {
 		requestCtx, finish := context.WithTimeout(operation, c.timeout)
-		snapshot, ok = c.nats.get(requestCtx, key, c.tags)
+		snapshot, err = c.nats.get(requestCtx, key, c.tags)
 		finish()
+		if err != nil {
+			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden) {
+				return Snapshot{}, err
+			}
+			return c.cached(key)
+		}
 	} else {
+		var ok bool
 		snapshot, ok, err = c.getHTTP(operation, key)
 		if errors.Is(err, ErrUnavailable) {
 			return c.cached(key)
@@ -202,15 +208,15 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 		if err != nil {
 			return Snapshot{}, err
 		}
+		if !ok {
+			return c.cached(key)
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return Snapshot{}, err
 	}
 	if c.ctx.Err() != nil {
 		return Snapshot{}, ErrClosed
-	}
-	if !ok {
-		return c.cached(key)
 	}
 	c.mu.Lock()
 	if c.closed || c.ctx.Err() != nil {

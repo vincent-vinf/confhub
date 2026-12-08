@@ -1,6 +1,6 @@
 # 多用户与管理权限
 
-权限覆盖控制台、`/api/admin` 管理 API 以及默认启用的客户端 HTTP/WebSocket 读取。客户端使用与本控制台相同的用户、启停状态和授权；没有单独的应用账号或角色体系。业务 NATS mTLS 是另一种传输，按 Broker subject 授权，不按这里的逐配置授权执行。
+权限覆盖控制台、`/api/admin` 管理 API 以及客户端配置读取。HTTP/WebSocket 和 NATS 都使用与本控制台相同的用户、启停状态和授权；没有单独的应用账号或角色体系。是否要求客户端认证由 `CONFHUB_CLIENT_AUTH` 控制，与使用哪种传输无关。
 
 ## 授权模型
 
@@ -48,7 +48,7 @@
 | optional | 携带令牌时按账号授权过滤；匿名读取保留旧行为，不能作为安全边界 |
 | off | 不校验也不过滤，仅用于已有网关鉴权或兼容迁移 |
 
-升级注意：该设置默认从旧版的匿名读取改为 `required`。升级前已部署的匿名 SDK/脚本需要先配置账号，或由运维显式设为 `optional`/`off`；`compose.nats.yaml` 已固定 `off`。
+升级注意：该设置默认从旧版的匿名读取改为 `required`。升级前已部署的匿名 SDK/脚本需要先配置账号，或由运维显式设为 `optional`/`off`。HTTP/WebSocket 和 NATS 共用该开关。
 
 客户端先用控制台账号登录：
 
@@ -61,11 +61,13 @@ Content-Type: application/json
 
 `account` 是 `username` 的别名，两者都提供时必须相同；SDK 通常只设置其中一个。成功返回 `token`、`expires_in` 和 `username`。令牌为 HS256 JWT，带 `kind=client` 和 `auth_version`，有效期由 `CONFHUB_CLIENT_TOKEN_EXPIRY`（默认 1 小时）决定并带 ±10% 抖动；它不能访问 `/api/admin`。之后在 HTTP 请求和 WebSocket 握手带上 `Authorization: Bearer <token>`。
 
+NATS 传输不调用该 HTTP 登录接口，而是在每次 NATS 请求中携带 `username`/`password`。服务端用同一用户表、启停状态和 `config.read` 授权校验；凭据错误返回 `A`，无权限返回 `D`。NATS 仍通过 Broker mTLS 保护传输，但 Broker subject ACL 不参与用户授权。
+
 每次读取和每个 WebSocket 订阅都检查该用户当前快照的 `config.read` 授权；无权读取统一返回 403，不会返回配置内容。账号快照有约 5 秒进程内缓存，因此禁用账号、重置密码或修改授权通常在一个缓存周期内生效，无需重新登录。WebSocket 连接还会在令牌到期或账号 revision 变化时关闭，SDK 会重新登录并按新权限重建订阅。客户端令牌只证明密码已通过校验，不能替代 HTTPS：令牌和密码在明文 HTTP 上都会被窃听。
 
 客户端读取不提供管理端的 namespace/group/配置列表接口；应用必须知道自己要读取的键，或通过自身配置获得这些键。SDK 的本地磁盘缓存可能保存此前已授权的快照；服务器不可达时会按既有缓存语义离线读取，若这不符合要求，请不要启用 `CacheDir`/`cache_dir`。
 
-边缘模式（`CONFHUB_ROLE=edge`）禁用管理写入，不能在边缘创建普通用户，也不会从云端复制用户表。未显式设置时边缘默认使用 `optional`，以保留既有匿名客户端；如需强制认证，应在边缘预置用户或将认证交给网关，默认 `required` 只适用于 standalone/cloud。业务 NATS 的请求载荷没有账号字段，Broker 只按客户端证书和 subject ACL 授权；因此 `CONFHUB_CLIENT_AUTH` 与 `CONFHUB_CLIENT_NATS=true` 不能同时启用，NATS 部署必须显式设为 `off`，并按 [client-transport-security.md](client-transport-security.md) 限制应用 subject。
+边缘模式（`CONFHUB_ROLE=edge`）禁用管理写入，不能在边缘创建普通用户，也不会从云端复制用户表。未显式设置时边缘默认使用 `optional`，以保留既有匿名客户端；如需强制认证，应在边缘预置用户或将认证交给网关，默认 `required` 只适用于 standalone/cloud。NATS 请求携带账号密码时，边缘 responder 同样按本地用户表授权；边缘没有普通用户时只能使用预置用户，或把认证交给网关。
 
 ## 认证及一致性
 

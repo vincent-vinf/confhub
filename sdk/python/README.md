@@ -33,7 +33,7 @@ with Client(
     print(client.get(Key("service.yaml")).content)
 ```
 
-账号必须拥有目标 namespace/group 的 `config.read`；无权限抛出 `Forbidden`，凭证无效抛出 `Unauthorized`。凭证只适用于 HTTP/WebSocket；NATS 传输使用 Broker mTLS 和 subject ACL，不能同时设置账号。明文 HTTP 会暴露密码和令牌；生产环境应使用 HTTPS。
+账号必须拥有目标 namespace/group 的 `config.read`；无权限抛出 `Forbidden`，凭证无效抛出 `Unauthorized`。凭证同时适用于 HTTP/WebSocket 和 NATS。NATS 仍使用 Broker mTLS 保护传输，但用户授权由服务端按账号检查；NATS 请求会携带账号密码。明文 HTTP 会暴露密码和令牌；生产环境应使用 HTTPS。
 
 ## 可选 NATS 业务配置传输
 

@@ -33,7 +33,7 @@ func TestRequireMTLSOptions(t *testing.T) {
 
 const exampleRequest = `{"key":{"namespace":"public","group":"DEFAULT_GROUP","name":"svc"},"tags":{"env":"gray"}}`
 
-func fixtureResolve(_ context.Context, key config.Key, tags map[string]string) (config.Effective, error) {
+func fixtureResolve(_ context.Context, key config.Key, tags map[string]string, _, _ string) (config.Effective, error) {
 	if err := key.Validate(); err != nil {
 		return config.Effective{}, err
 	}
@@ -41,6 +41,29 @@ func fixtureResolve(_ context.Context, key config.Key, tags map[string]string) (
 		return config.Effective{Key: key, Sequence: 42, Deleted: true}, nil
 	}
 	return config.Effective{Key: key, Sequence: 42, Revision: 2, Format: "text", Content: strings.Repeat(tags["env"], 300000)}, nil
+}
+
+func TestAuthenticationErrorsAndCredentials(t *testing.T) {
+	request := []byte(`{"key":{"namespace":"public","group":"DEFAULT_GROUP","name":"svc"},"tags":{},"username":"reader","password":"secret"}`)
+	for _, tc := range []struct {
+		err    error
+		marker string
+	}{{ErrUnauthorized, "A"}, {ErrForbidden, "D"}, {errors.New("unavailable"), "E"}} {
+		var reply []byte
+		resolve := func(_ context.Context, _ config.Key, _ map[string]string, username, password string) (config.Effective, error) {
+			if username != "reader" || password != "secret" {
+				t.Fatalf("credentials not decoded: %q/%q", username, password)
+			}
+			return config.Effective{}, tc.err
+		}
+		respond(t.Context(), &nats.Msg{Reply: "_INBOX.example_app.1", Data: request}, resolve, maxFrame*2, func(_ string, data []byte) error {
+			reply = data
+			return nil
+		})
+		if string(reply) != tc.marker {
+			t.Fatalf("error %v produced %q, want %q", tc.err, reply, tc.marker)
+		}
+	}
 }
 
 func TestResponseFraming(t *testing.T) {

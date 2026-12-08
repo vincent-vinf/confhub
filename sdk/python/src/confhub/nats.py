@@ -15,7 +15,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
-from .types import MAX_WIRE_BYTES, Closed, Key, Snapshot, Unavailable
+from .types import (
+    MAX_WIRE_BYTES,
+    Closed,
+    Forbidden,
+    Key,
+    Snapshot,
+    Unauthorized,
+    Unavailable,
+)
 
 if TYPE_CHECKING:
     from nats.aio.client import Client as NATSClient
@@ -72,7 +80,13 @@ def validate_addresses(addresses: Sequence[str]) -> None:
 
 
 class NATSTransport:
-    def __init__(self, addresses: Sequence[str], options: NATSOptions, timeout: float) -> None:
+    def __init__(
+        self,
+        addresses: Sequence[str],
+        options: NATSOptions,
+        timeout: float,
+        credentials: tuple[str, str] | None = None,
+    ) -> None:
         try:
             from nats.aio.client import Client
             from nats.errors import Error
@@ -105,6 +119,7 @@ class NATSTransport:
         self._closed = False
         self._addresses = tuple(addresses)
         self._timeout = timeout
+        self._credentials = credentials
         self.options = options
 
     async def _connect(self) -> "NATSClient":
@@ -136,7 +151,10 @@ class NATSTransport:
     async def _receive(self, key: Key, tags: str, deadline: float) -> Snapshot:
         connection = await self._connect()
         inbox = f"{self.options.inbox_prefix}.{uuid.uuid4().hex}"
-        request = json.dumps({"key": key.to_dict(), "tags": json.loads(tags)}).encode()
+        payload = {"key": key.to_dict(), "tags": json.loads(tags)}
+        if self._credentials is not None:
+            payload["username"], payload["password"] = self._credentials
+        request = json.dumps(payload).encode()
         subscription = await connection.subscribe(
             inbox, pending_msgs_limit=65536, pending_bytes_limit=2 * MAX_WIRE_BYTES
         )
@@ -153,6 +171,10 @@ class NATSTransport:
                 message = await subscription.next_msg(timeout=remaining)
                 chunk = message.data
                 marker = chunk[:1]
+                if chunk == b"A":
+                    raise Unauthorized("client authentication required")
+                if chunk == b"D":
+                    raise Forbidden("configuration access denied")
                 if chunk == b"E":
                     raise Unavailable("NATS configuration unavailable")
                 if (

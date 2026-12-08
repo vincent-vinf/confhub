@@ -111,7 +111,7 @@ func run() error {
 	workers.Add(1)
 	go func() { defer workers.Done(); hub.Run(ctx) }()
 	if clientNATS != nil {
-		workers.Go(func() { clientNATS.Run(ctx, app.ClientConfig) })
+		workers.Go(func() { clientNATS.Run(ctx, app.ClientNATSConfig) })
 	}
 	if !options.ReadOnly {
 		workers.Add(2)

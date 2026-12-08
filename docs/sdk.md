@@ -81,7 +81,7 @@ _ = err
 
 客户端令牌只证明密码已通过校验；每次 HTTP 读取和 WebSocket 订阅仍按账号当前授权检查。禁用账号或修改授权通常会在数秒内生效，WebSocket 会因账号 revision 变化而断开并由 SDK 重建订阅。令牌到期也会触发重连和重新登录。使用明文 HTTP 时密码和令牌没有传输保护。
 
-Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket；与 `Options.NATS` 同时设置会返回错误。NATS 的授权由 Broker 的 mTLS 和 subject ACL 完成。
+Go SDK 的 `Options.Account/Username/Password` 同时适用于 HTTP/WebSocket 和 NATS。使用 NATS 时，SDK 在每次请求中携带账号密码，服务端按当前用户授权检查；Broker 仍负责 mTLS 传输安全，但不需要 subject ACL。
 
 此接口合并初始读取与订阅注册，不需要先调用 `Get`；多地址故障切换仍可能产生多个 HTTP 请求。返回注册时的初始快照，后续通知可能在方法返回前开始执行。若应用需要依赖返回的初始内容处理通知，应在回调中等待初始内容完成初始化。替换失败保留原订阅；成功替换会取消原回调的 context，已经进入的原回调可能继续完成。传入 context 管理整个订阅生命周期，不应使用仅供一次读取的短超时 context。
 
@@ -165,6 +165,8 @@ Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓
 ```go
 client, err := confhub.New(confhub.Options{
     Addresses: []string{"tls://nats.example.internal:4222"},
+    Username:  "billing",
+    Password:  os.Getenv("CONFHUB_PASSWORD"),
     NATS: &confhub.NATSOptions{
         CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
         InboxPrefix: "_INBOX.example_app",
@@ -177,10 +179,14 @@ python -m pip install './sdk/python[nats]'
 ```
 
 ```python
+import os
+
 from confhub import Client, NATSOptions
 
 with Client(
     ["tls://nats.example.internal:4222"],
+    username="billing",
+    password=os.environ["CONFHUB_PASSWORD"],
     nats=NATSOptions(
         ca_file="/run/certs/ca.crt", cert_file="/run/certs/app.crt",
         key_file="/run/certs/app.key", inbox_prefix="_INBOX.example_app",

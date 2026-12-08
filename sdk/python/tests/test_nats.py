@@ -12,7 +12,17 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from confhub import AsyncClient, Closed, Key, NATSOptions, NotFound, Snapshot, Unavailable
+from confhub import (
+    AsyncClient,
+    Closed,
+    Forbidden,
+    Key,
+    NATSOptions,
+    NotFound,
+    Snapshot,
+    Unauthorized,
+    Unavailable,
+)
 
 
 def frame(marker: bytes, offset: int, payload: bytes) -> bytes:
@@ -257,6 +267,39 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(reply.startswith("_INBOX.app.") for reply in replies))
             with self.assertRaises(Closed):
                 await client.get(key)
+
+    async def test_credentials_and_authentication_errors(self):
+        key = Key("demo")
+        live = Snapshot(key, 1, "id", 1, 1, "private", "text")
+        marker: bytes | None = b"A"
+        requests = []
+
+        def respond(connection):
+            async def handler(message):
+                requests.append(json.loads(message.data))
+                if marker is None:
+                    await connection.publish(
+                        message.reply, frame(b"F", 0, json.dumps(live.to_dict()).encode())
+                    )
+                else:
+                    await connection.publish(message.reply, marker)
+
+            return handler
+
+        await self.responder(respond)
+        async with AsyncClient(
+            [self.address], username="reader", password="secret", nats=self.options
+        ) as client:
+            with self.assertRaises(Unauthorized):
+                await client.get(key)
+            marker = None
+            self.assertEqual(await client.get(key), live)
+            marker = b"D"
+            with self.assertRaises(Forbidden):
+                await client.get(key)
+        self.assertTrue(requests)
+        self.assertEqual(requests[0]["username"], "reader")
+        self.assertEqual(requests[0]["password"], "secret")
 
     async def test_disk_cache_is_scoped_by_nats_authentication_identity(self):
         key = Key("demo")
