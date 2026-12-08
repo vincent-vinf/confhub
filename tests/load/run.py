@@ -10,12 +10,14 @@ import json
 import os
 import platform
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
 import time
 import urllib.error
 import urllib.request
+from itertools import pairwise
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -100,6 +102,11 @@ class Environment:
             "CONFHUB_ADMIN_PASSWORD": secrets.token_hex(24),
             "CONFHUB_JWT_SECRET": secrets.token_hex(32),
         }
+        if args.soak:
+            # Test-only writers need a session that outlives measured workload.
+            self.settings["CONFHUB_JWT_EXPIRY"] = (
+                f"{args.duration + args.warmup + 86400}s"
+            )
         self.secret_file = report / ".env"
         self.command = [
             "docker",
@@ -147,7 +154,14 @@ class Environment:
         ).strip()
 
     def start(self):
-        self.compose("build", "app", log="build.log")
+        if self.args.image:
+            subprocess.run(
+                ["docker", "image", "tag", self.args.image, self.image],
+                env=self.env,
+                check=True,
+            )
+        else:
+            self.compose("build", "app", log="build.log")
         self.started = True
         self.compose("up", "-d", "--wait", "db", "app")
         port = self.output("port", "app", "8080").rsplit(":", 1)[1]
@@ -195,7 +209,16 @@ class Environment:
                 name: hashlib.sha256(
                     (ROOT / "tests/load" / name).read_bytes()
                 ).hexdigest()
-                for name in ("main.go", "run.py", "compose.yaml", "go.mod", "go.sum")
+                for name in (
+                    "main.go",
+                    "run.py",
+                    "compose.yaml",
+                    "go.mod",
+                    "go.sum",
+                    "soak.go",
+                    "soak_histogram.go",
+                    "soak_workload.go",
+                )
             },
             "generator_procs": self.args.generator_procs,
             "addresses": self.addresses,
@@ -220,7 +243,12 @@ class Environment:
         return metadata
 
     def sample(self, pid=None):
-        snapshot = {"time": time.time(), "containers": {}}
+        snapshot = {
+            "time": time.time(),
+            "containers": {},
+            "host_load": os.getloadavg(),
+            "report_free_bytes": shutil.disk_usage(self.report).free,
+        }
         for name, identifier in self.ids.items():
             stats = docker_get(
                 self.socket,
@@ -246,6 +274,11 @@ class Environment:
                 "running": inspect["State"]["Running"],
                 "oom": inspect["State"]["OOMKilled"],
                 "restarts": inspect["RestartCount"],
+            }
+        if self.args.soak:
+            snapshot["ready"] = {
+                name: ready(address)
+                for name, address in zip(SERVICES[:3], self.addresses)
             }
         if pid:
             with contextlib.suppress(OSError, ValueError):
@@ -307,7 +340,7 @@ def resource_summary(samples):
     for name in SERVICES:
         rows = [sample for sample in samples if name in sample["containers"]]
         peak_cpu = peak_throttle = 0.0
-        for previous, current in zip(rows, rows[1:]):
+        for previous, current in pairwise(rows):
             seconds = current["time"] - previous["time"]
             if seconds <= 0:
                 continue
@@ -336,7 +369,7 @@ def resource_summary(samples):
             }
     generators = [sample for sample in samples if "generator" in sample]
     cpus = []
-    for previous, current in zip(generators, generators[1:]):
+    for previous, current in pairwise(generators):
         seconds = current["time"] - previous["time"]
         if seconds > 0:
             cpus.append(
@@ -352,6 +385,34 @@ def resource_summary(samples):
             "peak_cpu_percent": round(max(cpus, default=0), 2),
             "peak_rss_bytes": max(row["generator"]["rss_bytes"] for row in generators),
         }
+    return out
+
+
+def online_summary(path, planned):
+    out = {"samples": 0, "successful": 0, "within_target": 0, "min": None, "max": None}
+    if path.exists():
+        with path.open() as stream:
+            for line in stream:
+                sample = json.loads(line)
+                if sample.get("phase") != "measure" or sample.get("final"):
+                    continue
+                out["samples"] += 1
+                online = sample.get("online_clients")
+                if online is None:
+                    continue
+                out["successful"] += 1
+                out["within_target"] += online >= planned * 0.99
+                out["min"] = (
+                    min(out["min"], online) if out["min"] is not None else online
+                )
+                out["max"] = (
+                    max(out["max"], online) if out["max"] is not None else online
+                )
+    out["pass"] = (
+        out["samples"] >= 2
+        and out["successful"] >= out["samples"] * 0.95
+        and out["within_target"] >= out["successful"] * 0.99
+    )
     return out
 
 
@@ -381,6 +442,8 @@ def plans(args):
                 else 0,
                 "publish_rate": point
                 if scenario == "write"
+                else args.soak_publish_rate
+                if args.soak
                 else 10
                 if scenario == "mixed"
                 else 1
@@ -414,6 +477,30 @@ def main():
     parser.add_argument("--poll-interval", default="100ms")
     parser.add_argument("--generator-procs", type=int, default=2)
     parser.add_argument("--report-dir")
+    parser.add_argument(
+        "--image", help="use an existing local ConfHub image instead of building"
+    )
+    parser.add_argument(
+        "--soak",
+        action="store_true",
+        help="single mixed point with bounded Go telemetry",
+    )
+    parser.add_argument("--soak-publish-rate", type=int, default=1)
+    parser.add_argument("--soak-seed", type=int, default=20261208)
+    parser.add_argument(
+        "--soak-rollback-every",
+        type=int,
+        default=8,
+        help="1/N rollback probability among full updates; 0 disables",
+    )
+    parser.add_argument(
+        "--soak-churn", type=int, default=8, help="parallel short-lived client workers"
+    )
+    parser.add_argument(
+        "--sample-interval",
+        type=float,
+        help="seconds between resource and soak samples",
+    )
     parser.add_argument("--require-all-pass", action="store_true")
     parser.add_argument(
         "--race-generator",
@@ -433,6 +520,26 @@ def main():
         or args.mixed_get_rate < 0
     ):
         parser.error("invalid workload parameters")
+    if args.sample_interval is None:
+        args.sample_interval = 30.0 if args.soak else 1.0
+    if not 0.5 <= args.sample_interval <= 300:
+        parser.error("sample-interval must be 0.5–300 seconds")
+    if args.soak and (
+        args.scenarios != "mixed"
+        or len(args.connections) != 1
+        or not 1 <= args.soak_publish_rate <= 10
+        or not 0 <= args.soak_seed < (1 << 64)
+        or args.soak_rollback_every < 0
+        or not 0 <= args.soak_churn <= 128
+        or not 3 * args.sample_interval
+        <= args.duration
+        <= min(7 * 86400, 25000 * args.sample_interval)
+    ):
+        parser.error(
+            "soak requires one mixed point, publish rate 1–10/s and duration from three samples to seven days"
+        )
+    if not args.soak and args.duration > 3600:
+        parser.error("use --soak for workloads longer than one hour")
     stamp = datetime.datetime.now(
         datetime.timezone(datetime.timedelta(hours=8))
     ).strftime("%Y%m%d-%H%M%S")
@@ -506,6 +613,27 @@ def main():
                 "--output",
                 str(directory / "load.json"),
             ]
+            if args.soak:
+                command += [
+                    "--soak-metrics",
+                    str(directory / "clients.jsonl"),
+                    "--soak-interval",
+                    f"{args.sample_interval}s",
+                    "--soak-seed",
+                    str(args.soak_seed),
+                    "--rollback-every",
+                    str(args.soak_rollback_every),
+                    "--soak-churn",
+                    str(args.soak_churn),
+                    "--get-p99",
+                    "1s",
+                    "--publish-p99",
+                    "3s",
+                    "--notification-p99",
+                    "5s",
+                    "--max-error",
+                    "0.01",
+                ]
             generator_env = dict(env.env)
             generator_env.update(
                 {
@@ -538,6 +666,13 @@ def main():
                         samples.append(sample)
                         stream.write(json.dumps(sample) + "\n")
                         stream.flush()
+                        if args.soak:
+                            os.fsync(stream.fileno())
+                        if sample["report_free_bytes"] < 5 << 30 and args.soak:
+                            env.metrics_errors.append(
+                                "less than 5 GiB available for reports"
+                            )
+                            env.generator.send_signal(signal.SIGTERM)
                         if any(
                             not data["running"]
                             for data in sample["containers"].values()
@@ -558,7 +693,10 @@ def main():
                             env.generator.kill()
                             env.generator.wait(timeout=5)
                         break
-                    time.sleep(1)
+                    try:
+                        env.generator.wait(timeout=args.sample_interval)
+                    except subprocess.TimeoutExpired:
+                        pass
             samples.append(env.sample())
             resources = resource_summary(samples)
             measured_samples = [
@@ -581,9 +719,15 @@ def main():
                 valid_metrics
                 and measured.get("notifications", {}).get("recorder_dropped", 0) == 0
             )
+            online = (
+                online_summary(directory / "clients.jsonl", plan["clients"])
+                if args.soak
+                else None
+            )
             stable = (
                 measured["pass"]
                 and valid_metrics
+                and (online is None or online["pass"])
                 and not any(
                     data["oom_or_restart"] for data in resources["containers"].values()
                 )
@@ -600,6 +744,7 @@ def main():
                 "stable": stable,
                 "valid_metrics": valid_metrics,
                 "generator_near_cpu_limit": generator_limited,
+                "online": online,
                 "exit_code": env.generator.returncode,
                 "wall_seconds": round(time.monotonic() - start, 2),
             }

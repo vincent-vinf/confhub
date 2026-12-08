@@ -31,11 +31,14 @@ type object = map[string]any
 type state struct {
 	ID       string `json:"id"`
 	Revision int64  `json:"revision"`
+	Version  int64  `json:"global_version"`
 }
 type fixture struct {
-	key        sdk.Key
-	state      state
-	main, beta string
+	key             sdk.Key
+	state           state
+	main, beta      string
+	previousMain    string
+	previousVersion int64
 }
 type distribution struct {
 	Count int     `json:"count"`
@@ -56,15 +59,16 @@ func summarize(values []time.Duration) distribution {
 }
 
 type counters struct {
-	mu                 sync.Mutex
-	Scheduled          int64         `json:"scheduled"`
-	Dropped            int64         `json:"dropped"`
-	OK                 int64         `json:"ok"`
-	Errors             int64         `json:"errors"`
-	Status             map[int]int64 `json:"status"`
-	Latency            distribution  `json:"latency"`
-	FromSchedule       distribution  `json:"from_schedule"`
-	latency, scheduled []time.Duration
+	mu                         sync.Mutex
+	Scheduled                  int64         `json:"scheduled"`
+	Dropped                    int64         `json:"dropped"`
+	OK                         int64         `json:"ok"`
+	Errors                     int64         `json:"errors"`
+	Status                     map[int]int64 `json:"status"`
+	Latency                    distribution  `json:"latency"`
+	FromSchedule               distribution  `json:"from_schedule"`
+	latency, scheduled         []time.Duration
+	soakLatency, soakScheduled *soakHistogram
 }
 
 func (c *counters) record(start, planned time.Time, status int, err error) {
@@ -82,12 +86,22 @@ func (c *counters) recordAt(start, planned, completed time.Time, status int, err
 	} else {
 		c.Errors++
 	}
-	c.latency = append(c.latency, completed.Sub(start))
-	c.scheduled = append(c.scheduled, completed.Sub(planned))
+	if c.soakLatency != nil {
+		c.soakLatency.add(completed.Sub(start))
+		c.soakScheduled.add(completed.Sub(planned))
+	} else {
+		c.latency = append(c.latency, completed.Sub(start))
+		c.scheduled = append(c.scheduled, completed.Sub(planned))
+	}
 }
 func (c *counters) finish() {
-	c.Latency = summarize(c.latency)
-	c.FromSchedule = summarize(c.scheduled)
+	if c.soakLatency != nil {
+		c.Latency = c.soakLatency.result()
+		c.FromSchedule = c.soakScheduled.result()
+	} else {
+		c.Latency = summarize(c.latency)
+		c.FromSchedule = summarize(c.scheduled)
+	}
 	c.latency = nil
 	c.scheduled = nil
 }
@@ -99,13 +113,19 @@ func (c *counters) failureRate() float64 {
 }
 
 type publication struct {
-	start             time.Time
-	config            int
-	beta              bool
-	expected          int
-	measured, success bool
-	seen              map[int]bool
-	latencies         []time.Duration
+	start                       time.Time
+	config                      int
+	beta                        bool
+	expected                    int
+	measured, success, complete bool
+	seen                        map[int]bool
+	latencies                   []time.Duration
+	version                     int64
+	content                     string
+}
+type mainPublication struct {
+	config  int
+	version int64
 }
 type subscriber struct {
 	client *sdk.Client
@@ -118,14 +138,27 @@ type book struct {
 	publications map[int64]*publication
 	latest       map[int]sdk.Snapshot
 	invalid      int
+	soak         *notificationResult
+	byVersion    map[mainPublication]int64
+	soakLatency  soakHistogram
+	soakSwept    time.Time
 }
 
-func (b *book) register(config int, beta bool, expected int, measured bool) int64 {
+func (b *book) register(config int, beta bool, expected int, measured bool, version int64, rollbackContent string, payload func(int64) string) (int64, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
+	b.expire(now)
 	b.next++
-	b.publications[b.next] = &publication{start: time.Now(), config: config, beta: beta, expected: expected, measured: measured, seen: map[int]bool{}}
-	return b.next
+	content := rollbackContent
+	if content == "" {
+		content = payload(b.next)
+	}
+	b.publications[b.next] = &publication{start: now, config: config, beta: beta, expected: expected, measured: measured, seen: map[int]bool{}, version: version, content: content}
+	if b.soak != nil && !beta {
+		b.byVersion[mainPublication{config, version}] = b.next
+	}
+	return b.next, content
 }
 
 type notificationResult struct {
@@ -141,16 +174,30 @@ func (b *book) result() notificationResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	out := notificationResult{Invalid: b.invalid}
+	histogram := b.soakLatency
 	var delays []time.Duration
+	if b.soak != nil {
+		out.Expected, out.Received = b.soak.Expected, b.soak.Received
+	}
 	for _, p := range b.publications {
 		if p.measured && p.success {
 			out.Expected += p.expected
 			out.Received += len(p.seen)
-			delays = append(delays, p.latencies...)
+			if b.soak != nil {
+				for _, latency := range p.latencies {
+					histogram.add(latency)
+				}
+			} else {
+				delays = append(delays, p.latencies...)
+			}
 		}
 	}
 	out.Unobserved = out.Expected - out.Received
-	out.Latency = summarize(delays)
+	if b.soak != nil {
+		out.Latency = histogram.result()
+	} else {
+		out.Latency = summarize(delays)
+	}
 	return out
 }
 
@@ -167,6 +214,11 @@ type report struct {
 	Get             counters           `json:"get"`
 	Publish         counters           `json:"publish"`
 	Notifications   notificationResult `json:"notifications"`
+	RollbackSuccess int64              `json:"rollback_success"`
+	RollbackErrors  int64              `json:"rollback_errors"`
+	ChurnSuccess    int64              `json:"churn_success"`
+	ChurnErrors     int64              `json:"churn_errors"`
+	SoakSeed        uint64             `json:"soak_seed,omitempty"`
 	Converged       bool               `json:"converged"`
 	Pass            bool               `json:"pass"`
 	Reasons         []string           `json:"reasons"`
@@ -202,6 +254,15 @@ type runner struct {
 	maxError                            float64
 	output                              string
 	created                             bool
+	soakPhase                           atomic.Value
+	soakReady                           atomic.Int64
+	rollbackSuccess, rollbackErrors     atomic.Int64
+	rollbackEvery                       int
+	soakPath                            string
+	soakSeed                            uint64
+	churnWorkers                        int
+	churnSuccess, churnErrors           atomic.Int64
+	soakStarted                         time.Time
 }
 
 func must(err error) {
@@ -267,12 +328,13 @@ func (r *runner) save(index int, f *fixture, content string, beta bool) (int, er
 		if !res.Changed {
 			return status, fmt.Errorf("load publication was unexpectedly a no-op")
 		}
-		f.state = res.State
 		if beta {
 			f.beta = content
 		} else {
+			f.previousMain, f.previousVersion = f.main, f.state.Version
 			f.main = content
 		}
+		f.state = res.State
 	}
 	return status, err
 }
@@ -347,6 +409,8 @@ func (r *runner) setup() {
 				})
 				if err != nil {
 					errors <- err
+				} else {
+					r.soakReady.Add(1)
 				}
 			}
 		}()
@@ -408,16 +472,22 @@ func (r *runner) observe(event observation) {
 		r.book.invalid++
 	}
 	r.book.latest[event.client] = value
-	parts := strings.SplitN(value.Content, "|", 3)
-	if len(parts) != 3 || parts[0] != "load" {
-		return
-	}
-	id, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil {
-		return
+	var id int64
+	if r.book.soak != nil && !event.gray {
+		id = r.book.byVersion[mainPublication{event.config, value.Version}]
+	} else {
+		parts := strings.SplitN(value.Content, "|", 3)
+		if len(parts) != 3 || parts[0] != "load" {
+			return
+		}
+		var err error
+		id, err = strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return
+		}
 	}
 	p := r.book.publications[id]
-	if p != nil && (p.config != event.config || p.beta != event.gray) {
+	if p != nil && (p.config != event.config || p.beta != event.gray || (p.content != "" && p.content != value.Content)) {
 		r.book.invalid++
 		return
 	}
@@ -428,17 +498,55 @@ func (r *runner) observe(event observation) {
 }
 
 func (r *runner) publish(fi int, beta, measured bool) (int, error, time.Time) {
+	return r.deliver(fi, beta, measured, false)
+}
+
+func (r *runner) deliver(fi int, beta, measured, rollback bool) (int, error, time.Time) {
 	expected := 0
 	for _, s := range r.subscribers {
 		if s.config == fi && s.gray == beta {
 			expected++
 		}
 	}
-	id := r.book.register(fi, beta, expected, measured)
-	status, err := r.save(fi, &r.fixtures[fi], r.payload(id), beta)
+	f := &r.fixtures[fi]
+	rollback = rollback && !beta && f.previousVersion > 0 && f.previousMain != f.main
+	var rollbackContent string
+	if rollback {
+		rollbackContent = f.previousMain
+	}
+	version := f.state.Version + 1
+	id, content := r.book.register(fi, beta, expected, measured, version, rollbackContent, r.payload)
+	var status int
+	var err error
+	if rollback {
+		body := edit(*f)
+		body["source_version"] = f.previousVersion
+		var response struct {
+			State   state `json:"state"`
+			Changed bool  `json:"changed"`
+		}
+		status, err = r.api(fi, "POST", path(f.key)+"/rollback", body, &response)
+		if err == nil && (!response.Changed || response.State.Version != version) {
+			err = fmt.Errorf("rollback did not create expected version %d", version)
+		}
+		if err == nil {
+			f.previousMain, f.previousVersion = f.main, f.state.Version
+			f.main, f.state = content, response.State
+		}
+		if measured {
+			if err == nil {
+				r.rollbackSuccess.Add(1)
+			} else {
+				r.rollbackErrors.Add(1)
+			}
+		}
+	} else {
+		status, err = r.save(fi, f, content, beta)
+	}
 	completed := time.Now()
 	r.book.mu.Lock()
 	r.book.publications[id].success = err == nil
+	r.book.publications[id].complete = true
 	r.book.mu.Unlock()
 	if measured && err != nil {
 		return status, fmt.Errorf("publication HTTP %d", status), completed
@@ -456,7 +564,7 @@ func (r *runner) converge(timeout time.Duration) bool {
 				expected = r.fixtures[s.config].beta
 			}
 			got, found := r.book.latest[i]
-			if !found || got.Content != expected || got.Beta != s.gray || got.Deleted {
+			if !found || got.Content != expected || got.Beta != s.gray || got.Deleted || (!s.gray && got.Version != r.fixtures[s.config].state.Version) {
 				all = false
 				break
 			}
@@ -513,6 +621,9 @@ func (r *runner) gets(duration time.Duration, rate int, c *counters) {
 	type job struct {
 		index   int
 		planned time.Time
+		live    bool
+		gray    bool
+		key     sdk.Key
 	}
 	jobs := make(chan job)
 	var wg sync.WaitGroup
@@ -524,7 +635,10 @@ func (r *runner) gets(duration time.Duration, rate int, c *counters) {
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(r.ctx, r.timeout)
 				k := r.read.key
-				u := r.addresses[job.index%len(r.addresses)] + "/api/client/config?" + url.Values{"namespace": {k.Namespace}, "group": {k.Group}, "name": {k.Name}}.Encode()
+				if job.live {
+					k = job.key
+				}
+				u := soakReadURL(r.addresses[job.index%len(r.addresses)], k, job.gray)
 				req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 				status := 0
 				if err == nil {
@@ -535,8 +649,16 @@ func (r *runner) gets(duration time.Duration, rate int, c *counters) {
 						var value sdk.Snapshot
 						err = json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&value)
 						res.Body.Close()
-						if err == nil && (status != 200 || value.Key != k || value.ID != r.read.state.ID || value.Content != r.read.main || value.Deleted) {
-							err = fmt.Errorf("GET status or contents mismatch")
+						if err == nil {
+							valid := status == 200 && value.Key == k && !value.Deleted
+							if job.live {
+								valid = valid && value.ID != "" && value.Beta == job.gray && validSoakContent(value.Content, r.size)
+							} else {
+								valid = valid && value.ID == r.read.state.ID && value.Content == r.read.main
+							}
+							if !valid {
+								err = fmt.Errorf("GET status or contents mismatch")
+							}
 						}
 					}
 				}
@@ -545,9 +667,16 @@ func (r *runner) gets(duration time.Duration, rate int, c *counters) {
 			}
 		}()
 	}
-	schedule(r.ctx, duration, rate, func(i int, p time.Time) bool {
+	random := r.rng(2)
+	r.schedule(duration, rate, 3, func(i int, p time.Time) bool {
+		next := job{index: i, planned: p}
+		if r.soakPath != "" && random.IntN(10) != 0 {
+			next.live, next.gray = true, random.IntN(5) == 0
+			next.key = r.fixtures[hotConfig(random, len(r.fixtures))].key
+			next.index = random.IntN(len(r.addresses))
+		}
 		select {
-		case jobs <- job{i, p}:
+		case jobs <- next:
 			return true
 		default:
 			return false
@@ -561,8 +690,8 @@ func (r *runner) publishes(duration time.Duration, rate int, c *counters, measur
 		return
 	}
 	type job struct {
-		beta    bool
-		planned time.Time
+		beta, rollback bool
+		planned        time.Time
 	}
 	queues := make([]chan job, len(r.fixtures))
 	var wg sync.WaitGroup
@@ -573,16 +702,22 @@ func (r *runner) publishes(duration time.Duration, rate int, c *counters, measur
 			defer wg.Done()
 			for job := range queues[fi] {
 				start := time.Now()
-				status, err, completed := r.publish(fi, job.beta, measured)
+				status, err, completed := r.deliver(fi, job.beta, measured, job.rollback)
 				c.recordAt(start, job.planned, completed, status, err)
 			}
 		}(i)
 	}
-	schedule(r.ctx, duration, rate, func(i int, p time.Time) bool {
+	random := r.rng(5)
+	r.schedule(duration, rate, 7, func(i int, p time.Time) bool {
 		fi := i % len(queues)
 		beta := r.out.Scenario == "mixed" && (i/len(queues))%5 == 4
+		rollback := false
+		if r.soakPath != "" {
+			fi, beta = hotConfig(random, len(queues)), random.IntN(5) == 0
+			rollback = measured && !beta && r.rollbackEvery > 0 && random.IntN(r.rollbackEvery) == 0
+		}
 		select {
-		case queues[fi] <- job{beta, p}:
+		case queues[fi] <- job{beta, rollback, p}:
 			return true
 		default:
 			return false
@@ -597,6 +732,12 @@ func (r *runner) phase(duration time.Duration, measured bool) {
 	get, pub := &counters{}, &counters{}
 	if measured {
 		get, pub = &r.out.Get, &r.out.Publish
+	}
+	if measured && r.churnWorkers > 0 {
+		churnCtx, cancel := context.WithCancel(r.ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); r.churn(churnCtx) }()
+		defer func() { cancel(); <-done }()
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -665,6 +806,9 @@ func (r *runner) evaluate() {
 	r.out.Publish.finish()
 	r.out.Notifications = r.book.result()
 	r.out.Notifications.RecorderDropped = r.recorderDropped.Load()
+	r.out.RollbackSuccess, r.out.RollbackErrors = r.rollbackSuccess.Load(), r.rollbackErrors.Load()
+	r.out.ChurnSuccess, r.out.ChurnErrors = r.churnSuccess.Load(), r.churnErrors.Load()
+	r.out.SoakSeed = r.soakSeed
 	add := func(ok bool, reason string) {
 		if !ok {
 			r.out.Reasons = append(r.out.Reasons, reason)
@@ -677,6 +821,9 @@ func (r *runner) evaluate() {
 	n := r.out.Notifications
 	add(n.RecorderDropped == 0, "measurement queue overflow")
 	add(n.Invalid == 0, "invalid or stale SDK snapshots")
+	add(r.rollbackEvery == 0 || r.out.RollbackSuccess > 0, "no rollback completed")
+	add(r.churnWorkers == 0 || r.out.ChurnSuccess > 0, "no churn subscriptions completed")
+	add(float64(r.out.ChurnErrors)/float64(max(1, r.out.ChurnSuccess+r.out.ChurnErrors)) <= r.maxError, "churn errors exceed limit")
 	add(n.Expected == 0 || float64(n.Unobserved)/float64(max(1, n.Expected)) <= r.maxError, "notification coverage below limit (coalesced or missing)")
 	add(n.Latency.P99 <= float64(r.notificationP99)/float64(time.Millisecond), "notification P99 exceeds limit")
 	add(r.out.Converged, "final SDK state did not converge")
@@ -687,6 +834,12 @@ func main() { os.Exit(run()) }
 func run() (code int) {
 	r := &runner{book: book{publications: map[int64]*publication{}, latest: map[int]sdk.Snapshot{}}}
 	var addresses string
+	var soakInterval time.Duration
+	flag.StringVar(&r.soakPath, "soak-metrics", "", "write periodic JSONL telemetry and retain bounded latency histograms")
+	flag.IntVar(&r.rollbackEvery, "rollback-every", 0, "1/N rollback probability for measured non-beta slots in soak; 0 disables")
+	flag.Uint64Var(&r.soakSeed, "soak-seed", 0, "seed for randomized soak workload")
+	flag.IntVar(&r.churnWorkers, "soak-churn", 0, "parallel short-lived SDK session workers in soak mode")
+	flag.DurationVar(&soakInterval, "soak-interval", 30*time.Second, "interval between soak telemetry samples")
 	flag.StringVar(&addresses, "addresses", os.Getenv("CONFHUB_LOAD_ADDRESSES"), "comma-separated instance URLs")
 	flag.StringVar(&r.out.Scenario, "scenario", "fanout", "get, idle, fanout, mixed, write")
 	flag.IntVar(&r.out.Clients, "clients", 1000, "real Go SDK clients (one WebSocket and subscription each)")
@@ -705,6 +858,9 @@ func run() (code int) {
 	flag.Float64Var(&r.maxError, "max-error", .001, "maximum error/drop/unobserved ratio")
 	flag.StringVar(&r.output, "output", "load.json", "JSON report")
 	flag.Parse()
+	if r.rollbackEvery < 0 || r.churnWorkers < 0 || r.churnWorkers > 128 || (r.rollbackEvery > 0 || r.churnWorkers > 0) && r.soakPath == "" {
+		return 2
+	}
 	if addresses == "" || os.Getenv("CONFHUB_LOAD_PASSWORD") == "" || r.size < 32 || r.size > 1<<20 || r.out.Configs < 1 || r.out.Clients < 0 || r.workers < 1 || r.connectWorkers < 1 || r.duration < time.Second || r.warmup < 0 || r.timeout <= 0 || r.out.GetRate < 0 || r.out.PublishRate < 0 || r.maxError < 0 || r.maxError > 1 {
 		return 2
 	}
@@ -736,7 +892,13 @@ func run() (code int) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	r.ctx = ctx
+	var stopSoak func() error
 	defer func() {
+		if stopSoak != nil {
+			if err := stopSoak(); err != nil {
+				r.out.Reasons = append(r.out.Reasons, "soak telemetry: "+err.Error())
+			}
+		}
 		_ = os.WriteFile(r.output+".phase", []byte("cleanup"), 0600)
 		if err := recover(); err != nil {
 			r.out.Reasons = append(r.out.Reasons, fmt.Sprint(err))
@@ -760,15 +922,33 @@ func run() (code int) {
 			code = 1
 		}
 	}()
+	if r.soakPath != "" {
+		if soakInterval <= 0 || r.out.Scenario != "mixed" {
+			return 2
+		}
+		r.book.soak = &notificationResult{}
+		r.book.byVersion = make(map[mainPublication]int64)
+		for _, c := range []*counters{&r.out.Get, &r.out.Publish} {
+			c.soakLatency, c.soakScheduled = &soakHistogram{}, &soakHistogram{}
+		}
+		r.soakStarted = time.Now()
+		r.soakPhase.Store("setup")
+		var err error
+		stopSoak, err = startSoak(r, r.soakPath, soakInterval)
+		must(err)
+	}
 	r.setup()
+	r.soakPhase.Store("warmup")
 	r.phase(r.warmup, false)
 	if !r.converge(10 * time.Second) {
 		panic("warmup did not converge")
 	}
 	start := time.Now()
+	r.soakPhase.Store("measure")
 	must(os.WriteFile(r.output+".phase", []byte("measure"), 0600))
 	r.phase(r.duration, true)
 	r.out.ElapsedSeconds = time.Since(start).Seconds()
+	r.soakPhase.Store("drain")
 	must(os.WriteFile(r.output+".phase", []byte("drain"), 0600))
 	r.out.Converged = r.converge(10 * time.Second)
 	return 0
