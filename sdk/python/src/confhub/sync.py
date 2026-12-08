@@ -24,9 +24,19 @@ class Client:
         timeout: float = 2.0,
         cache_dir: str | os.PathLike[str] | None = None,
         nats: NATSOptions | None = None,
+        account: str = "",
+        username: str = "",
+        password: str = "",
     ) -> None:
         self._client = AsyncClient(
-            addresses, tags=tags, timeout=timeout, cache_dir=cache_dir, nats=nats
+            addresses,
+            tags=tags,
+            timeout=timeout,
+            cache_dir=cache_dir,
+            nats=nats,
+            account=account,
+            username=username,
+            password=password,
         )
         self._loop = asyncio.new_event_loop()
         self._closed = False

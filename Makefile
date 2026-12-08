@@ -24,7 +24,7 @@ test-unit:
 
 sdk-unit:
 	go -C sdk/go test -race -short -count=1 ./...
-	$(SDK_PYTHON) -m unittest discover -s sdk/python/tests -p test_client.py -v
+	$(SDK_PYTHON) -m unittest discover -s sdk/python/tests -p "test_*.py" -v
 
 # Disposable PostgreSQL and three real instances; no deployment data is used.
 test-full:

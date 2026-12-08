@@ -121,6 +121,7 @@ func (s *Server) userRoutes(a *gin.RouterGroup) {
 		auditDetails(c, "", b.UserInput)
 		u, err := s.store.UpdateUser(c.Request.Context(), c.Param("id"), b.ExpectedRevision, b.UserInput)
 		if err == nil {
+			s.clientUsers.invalidate(u.ID)
 			auditDetails(c, "用户 / "+u.Username, b.UserInput)
 			slog.Info("user changed", "actor_id", currentUser(c).ID, "user_id", u.ID, "method", c.Request.Method)
 		}
@@ -139,6 +140,7 @@ func (s *Server) userRoutes(a *gin.RouterGroup) {
 		}
 		err := s.store.DeleteUser(c.Request.Context(), c.Param("id"), b.ExpectedRevision)
 		if err == nil {
+			s.clientUsers.invalidate(c.Param("id"))
 			slog.Info("user deleted", "actor_id", currentUser(c).ID, "user_id", c.Param("id"))
 		}
 		s.respond(c, gin.H{"deleted": err == nil}, err)
@@ -157,6 +159,7 @@ func (s *Server) userRoutes(a *gin.RouterGroup) {
 		}
 		err := s.store.ResetPassword(c.Request.Context(), c.Param("id"), b.ExpectedRevision, b.Password)
 		if err == nil {
+			s.clientUsers.invalidate(c.Param("id"))
 			slog.Info("user password reset", "actor_id", currentUser(c).ID, "user_id", c.Param("id"))
 		}
 		s.respond(c, gin.H{"changed": err == nil}, err)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"net/http"
 	"strings"
 	"time"
 
@@ -209,9 +210,21 @@ func (c *Client) watch() {
 			endpoint := c.endpoint(address, "/api/client/watch", nil)
 			endpoint = "ws" + strings.TrimPrefix(endpoint, "http")
 			dialer := websocket.Dialer{HandshakeTimeout: c.timeout}
-			conn, response, err := dialer.DialContext(c.ctx, endpoint, nil)
-			if response != nil && response.Body != nil {
-				response.Body.Close()
+			headers := http.Header{}
+			token, tokenErr := c.bearer(c.ctx)
+			if tokenErr == nil && token != "" {
+				headers.Set("Authorization", "Bearer "+token)
+			} else if tokenErr != nil {
+				c.report(tokenErr)
+			}
+			conn, response, err := dialer.DialContext(c.ctx, endpoint, headers)
+			if response != nil {
+				if response.StatusCode == http.StatusUnauthorized {
+					c.invalidate(token)
+				}
+				if response.Body != nil {
+					response.Body.Close()
+				}
 			}
 			if err != nil {
 				continue

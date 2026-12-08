@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/vincent-vinf/confhub/internal/config"
+	"github.com/vincent-vinf/confhub/internal/storage"
 )
 
 type confirmedEdit struct {
@@ -241,6 +242,14 @@ func queryTags(c *gin.Context) (map[string]string, error) {
 }
 func (s *Server) clientGet(c *gin.Context) {
 	k := config.Key{Namespace: c.DefaultQuery("namespace", "public"), Group: c.DefaultQuery("group", "DEFAULT_GROUP"), Name: c.Query("name")}
+	if err := k.Validate(); err != nil {
+		s.respond(c, nil, err)
+		return
+	}
+	if !s.clientAllowed(c, k.Namespace, k.Group) {
+		s.respond(c, nil, storage.ErrForbidden)
+		return
+	}
 	tags, err := queryTags(c)
 	if err != nil {
 		s.respond(c, nil, err)

@@ -25,6 +25,7 @@ docker exec "$test_name" psql -U confhub -d confhub -c 'CREATE DATABASE confhub_
 CONFHUB_DSN="postgres://confhub:ui-test-password@127.0.0.1:$test_port/confhub?sslmode=disable" \
 CONFHUB_ADMIN_PASSWORD=ui-test-password \
 CONFHUB_JWT_SECRET=ui-test-only-secret-at-least-32-bytes \
+CONFHUB_CLIENT_AUTH=off \
 CONFHUB_ROLE=cloud \
 CONFHUB_REPLICATION_TOKEN=ui-test-replication-token-at-least-32-bytes \
 CONFHUB_STATIC_DIR="$PWD/frontend/dist" \
@@ -39,6 +40,7 @@ docker exec "$test_name" psql -v ON_ERROR_STOP=1 -U confhub -d confhub -c \
 CONFHUB_DSN="postgres://confhub_readonly:ui-readonly-password@127.0.0.1:$test_port/confhub?sslmode=disable" \
 CONFHUB_READ_ONLY=true \
 CONFHUB_JWT_SECRET=ui-readonly-secret-at-least-32-bytes \
+CONFHUB_CLIENT_AUTH=off \
 CONFHUB_STATIC_DIR="$PWD/frontend/dist" \
 CONFHUB_LISTEN=127.0.0.1:18082 "$test_tmp/confhub" &
 test_readonly_pid=$!

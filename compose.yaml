@@ -17,6 +17,8 @@ x-app: &app
     CONFHUB_DSN: postgres://confhub:${CONFHUB_DB_PASSWORD:?set CONFHUB_DB_PASSWORD in .env}@db:5432/confhub?sslmode=disable
     CONFHUB_ADMIN_PASSWORD: ${CONFHUB_ADMIN_PASSWORD:?set CONFHUB_ADMIN_PASSWORD in .env}
     CONFHUB_JWT_SECRET: ${CONFHUB_JWT_SECRET:?set CONFHUB_JWT_SECRET in .env}
+    CONFHUB_CLIENT_AUTH: ${CONFHUB_CLIENT_AUTH:-required}
+    CONFHUB_CLIENT_TOKEN_EXPIRY: ${CONFHUB_CLIENT_TOKEN_EXPIRY:-1h}
   depends_on:
     db:
       condition: service_healthy

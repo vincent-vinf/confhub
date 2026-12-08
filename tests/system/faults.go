@@ -156,7 +156,7 @@ func (r *runner) faults() {
 	})
 	r.scene("faults/heartbeat-timeout", func() {
 		endpoint := "ws" + r.addresses[0][4:] + "/api/client/watch"
-		conn, _, err := websocket.DefaultDialer.Dial(endpoint, nil)
+		conn, _, err := websocket.DefaultDialer.Dial(endpoint, r.clientHeaders())
 		must(err)
 		defer conn.Close()
 		conn.SetPingHandler(func(string) error { return nil })

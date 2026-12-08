@@ -23,7 +23,7 @@ func (r *runner) slowConnection() {
 	r.observed(o, k, s, "warmup", "", 1)
 	raw, _ := json.Marshal(map[string]string{"run": r.namespace, "kind": "slow-wire"})
 	endpoint := "ws" + strings.TrimPrefix(r.addresses[0], "http") + "/api/client/watch?tags=" + url.QueryEscape(string(raw))
-	conn, _, err := websocket.DefaultDialer.Dial(endpoint, nil)
+	conn, _, err := websocket.DefaultDialer.Dial(endpoint, r.clientHeaders())
 	must(err)
 	defer conn.Close()
 	tcp, ok := conn.UnderlyingConn().(*net.TCPConn)

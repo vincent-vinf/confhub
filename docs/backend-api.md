@@ -119,9 +119,17 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 
 以下 HTTP 拉取与 WebSocket 订阅默认启用，可通过 `CONFHUB_CLIENT_HTTP=false` 同时关闭，并使用独立的 [业务 NATS mTLS](client-transport-security.md) 通道。NATS 默认向 `confhub.client.v1.get.<app>` 请求 `{"key":{...},"tags":{...}}`，并在匹配的 `_INBOX.<app>.<唯一标识>` 接收按序分帧的同一有效快照：每帧首字节 `C` 表示仍有后续帧，`F` 表示结束，`E` 表示请求无效或服务不可用；`C` 和 `F` 的首字节后是 4 字节大端偏移量，再跟对应片段；客户端按偏移校验连续性。每帧最多 32 KiB（含头部）。删除也返回快照。NATS SDK 订阅按周期读取当前快照，不使用 WebSocket。
 
+`POST /api/client/login` 使用控制台用户登录并返回短期客户端令牌：
+
+```json
+{"account":"reader","username":"reader","password":"…"}
+```
+
+成功返回 `{"token":"…","expires_in":3600,"username":"reader"}`。`account` 与 `username` 是别名，同时提供时必须相同。`CONFHUB_CLIENT_AUTH` 默认 `required`：登录后的 `GET /api/client/config` 和 WebSocket 握手需带 `Authorization: Bearer <token>`；`optional` 对携带令牌的请求按账号授权，匿名请求保留旧行为；`off` 不校验。客户端令牌带 `kind=client`，不能用于 `/api/admin`。详见 [users-permissions.md](users-permissions.md#客户端认证)。
+
 `GET /api/client/config?namespace=public&group=DEFAULT_GROUP&name=service&tags=…`
 
-`namespace/group` 省略时采用 `public/DEFAULT_GROUP`。`tags` 为 URL 编码的 JSON 字符串映射，如 `{"sys.ip":"10.0.0.1","sys.hostname":"node-a","env":"gray"}`。服务器不鉴权；客户端标签仅用于路由。内置标签由 SDK 采集，连接来源地址不等同于 `sys.ip`。
+`namespace/group` 省略时采用 `public/DEFAULT_GROUP`。`tags` 为 URL 编码的 JSON 字符串映射，如 `{"sys.ip":"10.0.0.1","sys.hostname":"node-a","env":"gray"}`。客户端标签仅用于路由；内置标签由 SDK 采集，连接来源地址不等同于 `sys.ip`。已认证账号必须拥有目标 namespace/group 的 `config.read`，否则返回 403。
 
 有效状态结构：
 
@@ -144,7 +152,7 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 
 ## WebSocket
 
-连接 `/api/client/watch?tags=…`，同一连接固定使用此标签上下文，订阅数量不设置固定上限。无需 Cookie 或令牌；携带浏览器 Origin 时必须同源。
+连接 `/api/client/watch?tags=…`，同一连接固定使用此标签上下文，订阅数量不设置固定上限。启用客户端认证时在握手中携带 `Authorization: Bearer <token>`，每个 subscription 都检查 `config.read`；无权限关闭连接（1008）。携带浏览器 Origin 时必须同源。令牌到期或账号 revision 变化会关闭连接，客户端需重新登录并重建订阅。
 
 ```json
 {"op":"subscribe","key":{"namespace":"public","group":"DEFAULT_GROUP","name":"service"}}

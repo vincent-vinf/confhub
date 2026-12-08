@@ -95,7 +95,7 @@ func TestReadOnlyProcessWithSelectOnlyDatabase(t *testing.T) {
 		}
 	}
 	process.Env = append(process.Env, "CONFHUB_TEST_READONLY_PROCESS=1", "CONFHUB_DSN="+readerDSN, "CONFHUB_LISTEN="+address,
-		"CONFHUB_JWT_SECRET=read-only-test-secret-at-least-32-bytes", "CONFHUB_CLEANUP_INTERVAL=20ms")
+		"CONFHUB_JWT_SECRET=read-only-test-secret-at-least-32-bytes", "CONFHUB_CLIENT_AUTH=off", "CONFHUB_CLEANUP_INTERVAL=20ms")
 	process.Stdout, process.Stderr = log, log
 	if err := process.Start(); err != nil {
 		t.Fatal(err)

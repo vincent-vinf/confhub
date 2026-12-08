@@ -13,9 +13,11 @@ import (
 const maxWireBytes = 8 << 20
 
 var (
-	ErrNotFound    = errors.New("confhub: configuration not found")
-	ErrUnavailable = errors.New("confhub: no available server or cached configuration")
-	ErrClosed      = errors.New("confhub: client closed")
+	ErrNotFound     = errors.New("confhub: configuration not found")
+	ErrUnavailable  = errors.New("confhub: no available server or cached configuration")
+	ErrClosed       = errors.New("confhub: client closed")
+	ErrUnauthorized = errors.New("confhub: client authentication failed")
+	ErrForbidden    = errors.New("confhub: configuration access denied")
 )
 
 type Key struct {

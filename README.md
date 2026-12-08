@@ -18,7 +18,7 @@ make frontend-install frontend-build build
 
 数据库迁移已合并为一个完整初始迁移（schema 1），首次启动在空数据库中创建全部表及默认组织。此前试用版数据库不提供升级兼容，请使用新的空数据库；不要通过 Force 或修改迁移标记复用旧表。
 
-管理员通过“用户管理”创建账号并授予只读或读写权限，支持整个命名空间或指定分组。在线客户端查看单独授权。账号权限覆盖控制台和管理 API；默认的业务 HTTP GET/WebSocket 不鉴权，可关闭并改用 NATS mTLS。[HTTPS 与客户端传输部署指南](docs/client-transport-security.md) · [多用户与权限](docs/users-permissions.md)。系统管理员可在“操作审计”查看管理操作并按用户、IP、操作、结果及时间筛选，见 [审计说明](docs/audit.md)。
+管理员通过“用户管理”创建账号并授予只读或读写权限，支持整个命名空间或指定分组。在线客户端查看单独授权。账号权限覆盖控制台、管理 API 和默认启用的业务 HTTP GET/WebSocket；客户端使用同一账号登录并只读取已授权的 namespace/group。也可关闭业务 HTTP 并改用 NATS mTLS。[HTTPS 与客户端传输部署指南](docs/client-transport-security.md) · [多用户与权限](docs/users-permissions.md)。系统管理员可在“操作审计”查看管理操作并按用户、IP、操作、结果及时间筛选，见 [审计说明](docs/audit.md)。
 
 也可以使用同一二进制单独执行数据库初始化：
 

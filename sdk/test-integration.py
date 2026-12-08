@@ -82,6 +82,8 @@ def main():
         env["CONFHUB_ADMIN_PASSWORD"] = password
         env["CONFHUB_SDK_TEST_PASSWORD"] = password
         env["CONFHUB_JWT_SECRET"] = secrets.token_hex(32)
+        # This interoperability runner exercises public reads without credentials.
+        env["CONFHUB_CLIENT_AUTH"] = "off"
         with tempfile.TemporaryDirectory(prefix="confhub-sdk-") as directory:
             binary = Path(directory) / "confhub"
             subprocess.run(

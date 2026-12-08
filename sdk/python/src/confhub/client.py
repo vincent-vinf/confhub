@@ -6,6 +6,7 @@ import json
 import os
 import random
 import socket
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import TracebackType
@@ -16,7 +17,16 @@ import aiohttp
 
 from .cache import DiskCache
 from .nats import NATSOptions, NATSTransport, validate_addresses
-from .types import MAX_WIRE_BYTES, Closed, Key, NotFound, Snapshot, Unavailable
+from .types import (
+    MAX_WIRE_BYTES,
+    Closed,
+    Forbidden,
+    Key,
+    NotFound,
+    Snapshot,
+    Unauthorized,
+    Unavailable,
+)
 
 Callback = Callable[[Snapshot], Awaitable[None] | None]
 
@@ -51,9 +61,19 @@ class AsyncClient:
         timeout: float = 2.0,
         cache_dir: str | os.PathLike[str] | None = None,
         nats: NATSOptions | None = None,
+        account: str = "",
+        username: str = "",
+        password: str = "",
     ) -> None:
         if isinstance(addresses, str) or not addresses or timeout <= 0:
             raise ValueError("server addresses and a positive timeout are required")
+        name = username or account
+        if account and username and account != username:
+            raise ValueError("account and username must match")
+        if bool(name) != bool(password):
+            raise ValueError("username and password must be provided together")
+        if name and nats is not None:
+            raise ValueError("client credentials require the HTTP/WebSocket transport")
         if nats is not None:
             validate_addresses(addresses)
         else:
@@ -101,6 +121,10 @@ class AsyncClient:
         self._watcher: asyncio.Task[None] | None = None
         self._generation = 0
         self._wake = asyncio.Event()
+        self._credentials = (name, password) if name else None
+        self._token = ""
+        self._token_expires = 0.0
+        self._auth_lock = asyncio.Lock()
 
     def _check_loop(self) -> None:
         if self._closed:
@@ -117,6 +141,48 @@ class AsyncClient:
                 timeout=aiohttp.ClientTimeout(total=self._timeout)
             )
         return self._session
+
+    async def _ensure_token(self) -> str:
+        if self._credentials is None:
+            return ""
+        async with self._auth_lock:
+            if self._token and self._token_expires - time.monotonic() > 30:
+                return self._token
+            session = await self._transport()
+            username, password = self._credentials
+            payload = {"account": username, "username": username, "password": password}
+            for address in self._addresses:
+                try:
+                    async with session.post(
+                        address + "/api/client/login", json=payload
+                    ) as response:
+                        if response.status == 401:
+                            raise Unauthorized("client authentication failed")
+                        if response.status == 403:
+                            raise Forbidden("client authentication is disabled")
+                        if response.status != 200:
+                            continue
+                        body = await response.json()
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
+                    continue
+                token = body.get("token")
+                expires_in = body.get("expires_in")
+                if (
+                    not isinstance(token, str)
+                    or not token
+                    or type(expires_in) is not int
+                    or expires_in <= 0
+                ):
+                    continue
+                self._token = token
+                self._token_expires = time.monotonic() + expires_in
+                return token
+            raise Unavailable("client authentication is unavailable")
+
+    def _clear_token(self, token: str) -> None:
+        if self._token == token:
+            self._token = ""
+            self._token_expires = 0.0
 
     async def get(self, key: Key) -> Snapshot:
         if self._nats is None:
@@ -137,22 +203,42 @@ class AsyncClient:
     async def _get_http(self, key: Key) -> Snapshot:
         session = await self._transport()
         params = {**key.to_dict(), "tags": self._tags}
-        for address in self._addresses:
+        for attempt in range(2):
             try:
-                async with session.get(address + "/api/client/config", params=params) as response:
-                    if response.status not in (200, 404):
-                        continue
-                    raw = bytearray()
-                    async for chunk in response.content.iter_chunked(65536):
-                        raw.extend(chunk)
-                        if len(raw) > MAX_WIRE_BYTES:
-                            raise ValueError("configuration response too large")
-                    value = Snapshot.from_dict(json.loads(raw))
-                    if value.key != key or value.deleted != (response.status == 404):
-                        raise ValueError("configuration response mismatch")
-            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
+                token = await self._ensure_token()
+            except Unavailable:
+                return await self._cached(key)
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            unauthorized = False
+            for address in self._addresses:
+                try:
+                    async with session.get(
+                        address + "/api/client/config", params=params, headers=headers
+                    ) as response:
+                        if response.status == 401:
+                            unauthorized = True
+                            break
+                        if response.status == 403:
+                            raise Forbidden("configuration access denied")
+                        if response.status not in (200, 404):
+                            continue
+                        raw = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            raw.extend(chunk)
+                            if len(raw) > MAX_WIRE_BYTES:
+                                raise ValueError("configuration response too large")
+                        value = Snapshot.from_dict(json.loads(raw))
+                        if value.key != key or value.deleted != (response.status == 404):
+                            raise ValueError("configuration response mismatch")
+                except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
+                    continue
+                return await self._accept_online(value)
+            if unauthorized and self._credentials is not None and attempt == 0:
+                self._clear_token(token)
                 continue
-            return await self._accept_online(value)
+            if unauthorized:
+                raise Unauthorized("client authentication failed")
+            break
         if self._closed:
             raise Closed("client closed")
         return await self._cached(key)
@@ -364,11 +450,19 @@ class AsyncClient:
             for _ in self._addresses:
                 address = self._addresses[index % len(self._addresses)]
                 index += 1
+                token = ""
                 try:
+                    try:
+                        token = await self._ensure_token()
+                    except (Unauthorized, Forbidden, Unavailable) as error:
+                        self._report(error)
+                        break
+                    headers = {"Authorization": f"Bearer {token}"} if token else {}
                     connected_at = asyncio.get_running_loop().time()
                     async with session.ws_connect(
                         address + "/api/client/watch",
                         params={"tags": self._tags},
+                        headers=headers,
                         autoping=True,
                         max_msg_size=MAX_WIRE_BYTES,
                         timeout=aiohttp.ClientWSTimeout(ws_receive=35, ws_close=self._timeout),
@@ -398,6 +492,10 @@ class AsyncClient:
                         backoff = 0.5
                     if self._generation != generation:
                         break
+                except aiohttp.WSServerHandshakeError as error:
+                    if error.status == 401:
+                        self._clear_token(token)
+                    continue
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError):
                     continue
                 finally:

@@ -1,6 +1,6 @@
 # 多用户与管理权限
 
-权限覆盖控制台及 `/api/admin` 管理 API。默认的客户端 HTTP GET 和 WebSocket 不鉴权，管理用户授权不约束 SDK 的有效配置读取。需要认证客户端时可关闭业务 HTTP 并使用 [NATS mTLS 与 Broker subject 授权](client-transport-security.md)；它不按管理账号配置的命名空间权限逐配置授权。
+权限覆盖控制台、`/api/admin` 管理 API 以及默认启用的客户端 HTTP/WebSocket 读取。客户端使用与本控制台相同的用户、启停状态和授权；没有单独的应用账号或角色体系。业务 NATS mTLS 是另一种传输，按 Broker subject 授权，不按这里的逐配置授权执行。
 
 ## 授权模型
 
@@ -37,6 +37,35 @@
 客户端连接可能包含多个范围的订阅，标签属于连接，因此 clients.read 单独授予全局权限。无此权限仍可手动输入灰度标签，内置标签名仍可建议，不能读取在线标签值。
 
 系统管理员拥有全部权限。初始化的 admin 禁止删除、禁用或降级，保证始终有可用管理员；可以修改其密码。其他管理员由已有管理员创建，不可修改用户名。授权按 namespace/group 名字绑定，删除组织不删除授权，重建同名组织会继续匹配原授权。
+
+## 客户端认证
+
+`CONFHUB_CLIENT_AUTH` 控制 HTTP/WebSocket 读取：
+
+| 值 | 行为 |
+| --- | --- |
+| required（默认） | 未携带有效 Bearer 令牌的 `/api/client/config` 和 `/api/client/watch` 返回 401 |
+| optional | 携带令牌时按账号授权过滤；匿名读取保留旧行为，不能作为安全边界 |
+| off | 不校验也不过滤，仅用于已有网关鉴权或兼容迁移 |
+
+升级注意：该设置默认从旧版的匿名读取改为 `required`。升级前已部署的匿名 SDK/脚本需要先配置账号，或由运维显式设为 `optional`/`off`；`compose.nats.yaml` 已固定 `off`。
+
+客户端先用控制台账号登录：
+
+```http
+POST /api/client/login
+Content-Type: application/json
+
+{"account":"reader","username":"reader","password":"…"}
+```
+
+`account` 是 `username` 的别名，两者都提供时必须相同；SDK 通常只设置其中一个。成功返回 `token`、`expires_in` 和 `username`。令牌为 HS256 JWT，带 `kind=client` 和 `auth_version`，有效期由 `CONFHUB_CLIENT_TOKEN_EXPIRY`（默认 1 小时）决定并带 ±10% 抖动；它不能访问 `/api/admin`。之后在 HTTP 请求和 WebSocket 握手带上 `Authorization: Bearer <token>`。
+
+每次读取和每个 WebSocket 订阅都检查该用户当前快照的 `config.read` 授权；无权读取统一返回 403，不会返回配置内容。账号快照有约 5 秒进程内缓存，因此禁用账号、重置密码或修改授权通常在一个缓存周期内生效，无需重新登录。WebSocket 连接还会在令牌到期或账号 revision 变化时关闭，SDK 会重新登录并按新权限重建订阅。客户端令牌只证明密码已通过校验，不能替代 HTTPS：令牌和密码在明文 HTTP 上都会被窃听。
+
+客户端读取不提供管理端的 namespace/group/配置列表接口；应用必须知道自己要读取的键，或通过自身配置获得这些键。SDK 的本地磁盘缓存可能保存此前已授权的快照；服务器不可达时会按既有缓存语义离线读取，若这不符合要求，请不要启用 `CacheDir`/`cache_dir`。
+
+边缘模式（`CONFHUB_ROLE=edge`）禁用管理写入，不能在边缘创建普通用户，也不会从云端复制用户表。未显式设置时边缘默认使用 `optional`，以保留既有匿名客户端；如需强制认证，应在边缘预置用户或将认证交给网关，默认 `required` 只适用于 standalone/cloud。业务 NATS 的请求载荷没有账号字段，Broker 只按客户端证书和 subject ACL 授权；因此 `CONFHUB_CLIENT_AUTH` 与 `CONFHUB_CLIENT_NATS=true` 不能同时启用，NATS 部署必须显式设为 `off`，并按 [client-transport-security.md](client-transport-security.md) 限制应用 subject。
 
 ## 认证及一致性
 

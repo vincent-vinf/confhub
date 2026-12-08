@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 	"github.com/vincent-vinf/confhub/internal/config"
+	"github.com/vincent-vinf/confhub/internal/storage"
 	"github.com/vincent-vinf/confhub/internal/syncer"
 )
 
@@ -27,6 +28,7 @@ func (s *Server) watch(c *gin.Context) {
 		s.respond(c, nil, err)
 		return
 	}
+	user, authenticated := clientIdentity(c)
 	session, err := s.hub.NewSession(tags)
 	if err != nil {
 		s.respond(c, nil, err)
@@ -54,6 +56,16 @@ func (s *Server) watch(c *gin.Context) {
 	slog.Info("client connected", "source_address", c.Request.RemoteAddr)
 	ctx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
+	if expiry := clientExpiry(c); authenticated && !expiry.IsZero() {
+		go func() {
+			if waitUntil(ctx, time.Until(expiry)) {
+				conn.Close()
+			}
+		}()
+	}
+	if authenticated {
+		go s.watchClientAccount(ctx, conn, user)
+	}
 	writerDone := make(chan struct{})
 	go func() { defer close(writerDone); defer conn.Close(); s.writeSnapshots(ctx, conn, session) }()
 	conn.SetReadLimit(64 << 10)
@@ -70,7 +82,13 @@ func (s *Server) watch(c *gin.Context) {
 		opCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 		switch message.Op {
 		case "subscribe":
-			err = session.Subscribe(opCtx, message.Key)
+			err = message.Key.Validate()
+			if err == nil && authenticated && !user.Allows("config.read", message.Key.Namespace, message.Key.Group) {
+				err = storage.ErrForbidden
+			}
+			if err == nil {
+				err = session.Subscribe(opCtx, message.Key)
+			}
 		case "unsubscribe":
 			err = message.Key.Validate()
 			if err == nil {
@@ -90,6 +108,37 @@ func (s *Server) watch(c *gin.Context) {
 	conn.Close()
 	<-writerDone
 }
+func (s *Server) watchClientAccount(ctx context.Context, conn *websocket.Conn, connected storage.User) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			user, err := s.clientUsers.user(ctx, s.store, connected.ID)
+			if err != nil || !user.Enabled || user.AuthVersion != connected.AuthVersion || user.Revision != connected.Revision {
+				conn.Close()
+				return
+			}
+		}
+	}
+}
+
+func waitUntil(ctx context.Context, duration time.Duration) bool {
+	if duration <= 0 {
+		return true
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (s *Server) writeSnapshots(ctx context.Context, conn *websocket.Conn, session *syncer.Session) {
 	nextHeartbeat := time.Now().Add(10 * time.Second)
 	for {

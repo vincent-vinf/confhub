@@ -15,7 +15,7 @@
 
 前端由 Go/Gin 直接提供构建目录的静态文件，不引入第二个前端 HTTP 服务。SPA 页面回退与管理、客户端接口及 WebSocket 路由分开，不能把未知接口或缺失静态资源回退为 index.html。
 
-管理认证使用默认有效 2 小时的 JWT，不提供刷新令牌，由 HttpOnly Cookie 携带。所有实例通过 flag/env 共享签名密钥。每个管理请求查询一致的用户状态及授权，JWT 携带用户 ID 和认证版本；禁用、启停及改密/重置密码使旧令牌失效，权限变更在下一次请求生效。退出只清除当前浏览器 Cookie。管理写入继续校验同源来源。详见 [users-permissions.md](users-permissions.md)。
+管理认证使用默认有效 2 小时的 JWT，不提供刷新令牌，由 HttpOnly Cookie 携带。所有实例通过 flag/env 共享签名密钥。每个管理请求查询一致的用户状态及授权，JWT 携带用户 ID 和认证版本；禁用、启停及改密/重置密码使旧令牌失效，权限变更在下一次请求生效。退出只清除当前浏览器 Cookie。管理写入继续校验同源来源。详见 [users-permissions.md](users-permissions.md)。客户端 HTTP/WS 默认使用同一用户体系：客户端用账号密码换取短期 Bearer 令牌，每次读取按当前用户授权检查；账号禁用、改密或授权变化在约 5 秒内生效，WebSocket 会随账号 revision 或令牌到期重连。
 
 ## 数据模型
 

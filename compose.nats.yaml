@@ -2,6 +2,8 @@
 x-nats: &nats
   environment:
     CONFHUB_CLIENT_HTTP: ${CONFHUB_CLIENT_HTTP:-false}
+    # Business NATS relies on broker mTLS/subject ACLs, not console grants.
+    CONFHUB_CLIENT_AUTH: "off"
     CONFHUB_CLIENT_NATS: "true"
     CONFHUB_CLIENT_NATS_URL: ${CONFHUB_CLIENT_NATS_URL:?set the TLS business NATS URLs}
     CONFHUB_CLIENT_NATS_SUBJECT: ${CONFHUB_CLIENT_NATS_SUBJECT:-confhub.client.v1.get}

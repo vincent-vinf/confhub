@@ -1,6 +1,8 @@
 # 控制台 HTTPS 与业务客户端 NATS mTLS
 
-控制台 HTTPS、业务客户端传输和 Cloud/Edge 复制是独立设置。默认保留原部署行为：服务监听 HTTP，业务客户端用 HTTP 拉取和 WebSocket 订阅，业务 NATS 关闭。**如果要禁止匿名读取，请关闭业务 HTTP，而不是只启用 HTTPS。**
+业务 NATS 传输不携带控制台账号，按客户端证书和 Broker subject ACL 授权。启用 `CONFHUB_CLIENT_NATS=true` 时必须同时设置 `CONFHUB_CLIENT_AUTH=off`；服务端会拒绝同时启用 HTTP/WS 账号认证和 NATS 业务传输，避免出现一条绕过账号授权的读取路径。HTTP/WebSocket 的账号认证见 [users-permissions.md](users-permissions.md#客户端认证)。
+
+控制台 HTTPS、业务客户端传输和 Cloud/Edge 复制是独立设置。服务监听 HTTP，业务客户端默认使用 HTTP 拉取和 WebSocket 订阅并要求账号认证，业务 NATS 关闭。**HTTPS 只保护传输，不替代账号认证；匿名读取是否允许由 `CONFHUB_CLIENT_AUTH` 控制。**
 
 ## 控制台 HTTPS
 

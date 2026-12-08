@@ -19,6 +19,8 @@ x-app: &app
     CONFHUB_DATABASE: ${CONFHUB_DATABASE:-postgres}
     CONFHUB_DSN: ${CONFHUB_DSN:?set CONFHUB_DSN to the replicated database}
     CONFHUB_JWT_SECRET: ${CONFHUB_JWT_SECRET:?set CONFHUB_JWT_SECRET}
+    CONFHUB_CLIENT_AUTH: ${CONFHUB_CLIENT_AUTH:-required}
+    CONFHUB_CLIENT_TOKEN_EXPIRY: ${CONFHUB_CLIENT_TOKEN_EXPIRY:-1h}
   healthcheck:
     test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health/ready"]
     interval: 5s

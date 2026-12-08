@@ -3,6 +3,7 @@ package confhub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,12 @@ type Options struct {
 	Addresses []string
 	Tags      map[string]string
 	Timeout   time.Duration
+	// Account is accepted as an alias for Username. When both are set, they
+	// must be identical. Credentials authenticate public configuration reads
+	// with the same account and grants as the management console.
+	Account  string
+	Username string
+	Password string
 	// CacheDir enables private, atomic disk snapshots. Empty disables persistence.
 	CacheDir string
 	// NATS selects NATS instead of HTTP and WebSocket. Addresses must then be tls:// broker URLs.
@@ -47,6 +54,8 @@ type Client struct {
 	wg             sync.WaitGroup
 	closeOnce      sync.Once
 	done           chan struct{}
+	credentials    *clientCredentials
+	auth           clientAuth
 }
 
 func New(options Options) (*Client, error) {
@@ -58,6 +67,19 @@ func New(options Options) (*Client, error) {
 	}
 	if options.Timeout == 0 {
 		options.Timeout = 2 * time.Second
+	}
+	username := options.Username
+	if username == "" {
+		username = options.Account
+	}
+	if options.Account != "" && options.Username != "" && options.Account != options.Username {
+		return nil, fmt.Errorf("confhub: account and username must match")
+	}
+	if (username == "") != (options.Password == "") {
+		return nil, fmt.Errorf("confhub: username and password must be provided together")
+	}
+	if username != "" && options.NATS != nil {
+		return nil, fmt.Errorf("confhub: client credentials require the HTTP/WebSocket transport")
 	}
 	addresses := make([]string, 0, len(options.Addresses))
 	for _, address := range options.Addresses {
@@ -96,6 +118,9 @@ func New(options Options) (*Client, error) {
 	raw, _ := json.Marshal(tags)
 	ctx, cancel := context.WithCancel(context.Background())
 	client := &Client{addresses: addresses, tags: string(raw), timeout: options.Timeout, ctx: ctx, cancel: cancel, records: map[Key]Snapshot{}, errors: make(chan error, 1), subscriptions: map[Key]*subscription{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	if username != "" {
+		client.credentials = &clientCredentials{username: username, password: options.Password}
+	}
 	if options.NATS != nil {
 		transport, err := connectNATS(ctx, addresses, options.Timeout, *options.NATS)
 		if err != nil {
@@ -170,7 +195,13 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 		snapshot, ok = c.nats.get(requestCtx, key, c.tags)
 		finish()
 	} else {
-		snapshot, ok = c.getHTTP(operation, key)
+		snapshot, ok, err = c.getHTTP(operation, key)
+		if errors.Is(err, ErrUnavailable) {
+			return c.cached(key)
+		}
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return Snapshot{}, err
@@ -194,29 +225,57 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 	return snapshot, nil
 }
 
-func (c *Client) getHTTP(operation context.Context, key Key) (Snapshot, bool) {
-	for _, address := range c.addresses {
-		requestCtx, finish := context.WithTimeout(operation, c.timeout)
-		request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, c.endpoint(address, "/api/client/config", &key), nil)
+func (c *Client) getHTTP(operation context.Context, key Key) (Snapshot, bool, error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := c.bearer(operation)
 		if err != nil {
+			return Snapshot{}, false, err
+		}
+		unauthorized := false
+		for _, address := range c.addresses {
+			requestCtx, finish := context.WithTimeout(operation, c.timeout)
+			request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, c.endpoint(address, "/api/client/config", &key), nil)
+			if err == nil && token != "" {
+				request.Header.Set("Authorization", "Bearer "+token)
+			}
+			var response *http.Response
+			if err == nil {
+				response, err = c.http.Do(request)
+			}
+			if err != nil {
+				finish()
+				continue
+			}
+			if response.StatusCode == http.StatusUnauthorized {
+				response.Body.Close()
+				finish()
+				unauthorized = true
+				break
+			}
+			if response.StatusCode == http.StatusForbidden {
+				response.Body.Close()
+				finish()
+				return Snapshot{}, false, ErrForbidden
+			}
+			var snapshot Snapshot
+			decodeErr := json.NewDecoder(io.LimitReader(response.Body, maxWireBytes)).Decode(&snapshot)
+			response.Body.Close()
 			finish()
+			if decodeErr != nil || !snapshot.valid(key) || (response.StatusCode != 200 && response.StatusCode != 404) || (response.StatusCode == 404) != snapshot.Deleted {
+				continue
+			}
+			return snapshot, true, nil
+		}
+		if unauthorized && c.credentials != nil && attempt == 0 {
+			c.invalidate(token)
 			continue
 		}
-		response, err := c.http.Do(request)
-		if err != nil {
-			finish()
-			continue
+		if unauthorized {
+			return Snapshot{}, false, ErrUnauthorized
 		}
-		var snapshot Snapshot
-		decodeErr := json.NewDecoder(io.LimitReader(response.Body, maxWireBytes)).Decode(&snapshot)
-		response.Body.Close()
-		finish()
-		if decodeErr != nil || !snapshot.valid(key) || (response.StatusCode != 200 && response.StatusCode != 404) || (response.StatusCode == 404) != snapshot.Deleted {
-			continue
-		}
-		return snapshot, true
+		return Snapshot{}, false, nil
 	}
-	return Snapshot{}, false
+	return Snapshot{}, false, ErrUnauthorized
 }
 
 // Errors reports the latest asynchronous persistence or callback error. It is

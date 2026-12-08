@@ -191,7 +191,9 @@ func (r *runner) audit() {
 		require(r.as(c, 1, "GET", path, nil, 200).headers.Get("X-Request-ID") == "", "background query was audited")
 	}
 	clientURL := "/api/client/config?" + url.Values{"namespace": {r.namespace}, "group": {k.Group}, "name": {k.Name}}.Encode()
-	require(r.as(&http.Client{Timeout: r.timeout}, 1, "GET", clientURL, nil, 200).headers.Get("X-Request-ID") == "", "anonymous SDK read was audited")
+	response, _, err := r.clientResponse(1, clientURL)
+	must(err)
+	require(response.StatusCode == 200 && response.Header.Get("X-Request-ID") == "", "client read was audited")
 	for _, raw := range []string{"limit=101", "before=invalid", "ip=invalid", "result=unknown", "from=invalid"} {
 		r.status(1, "GET", "/api/admin/audits?"+raw, nil, 400)
 	}

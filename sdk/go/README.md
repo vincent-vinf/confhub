@@ -6,6 +6,20 @@
 
 安装、完整示例、缓存和回调语义见仓库 [docs/sdk.md](../../docs/sdk.md)。
 
+## 客户端认证
+
+服务端默认要求客户端使用控制台账号认证。设置 `Options.Username` 和 `Options.Password`（`Options.Account` 是用户名的别名）后，SDK 自动调用 `/api/client/login`，缓存短期令牌并在 401 时重新登录一次。账号必须拥有目标 namespace/group 的 `config.read`；无权限返回 `ErrForbidden`，凭证无效返回 `ErrUnauthorized`。
+
+```go
+client, err := confhub.New(confhub.Options{
+    Addresses: []string{"https://confhub.example.com"},
+    Username:  "billing",
+    Password:  os.Getenv("CONFHUB_PASSWORD"),
+})
+```
+
+凭证只适用于 HTTP/WebSocket。NATS 传输使用 Broker mTLS 和 subject ACL，不能同时设置账号。明文 HTTP 会暴露密码和令牌；生产环境应使用 HTTPS。
+
 ## 可选 NATS 传输
 
 默认仍使用 HTTP 读取、WebSocket 订阅。设置 `Options.NATS` 后，`Addresses`

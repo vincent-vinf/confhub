@@ -30,6 +30,8 @@ type Settings struct {
 	ReplicationNATSOptions                                                           []nats.Option
 	ClientHTTP, ClientNATS                                                           bool
 	ClientNATSOptions                                                                clientnats.Options
+	ClientAuth                                                                       string
+	ClientTokenExpiry                                                                time.Duration
 }
 
 func Parse(args []string, getenv func(string) string) (Settings, error) {
@@ -66,6 +68,7 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.ClientNATSOptions.CAFile, "client-nats-ca-file", env("CLIENT_NATS_CA_FILE", ""), "PEM CA for business NATS broker verification")
 	f.StringVar(&s.ClientNATSOptions.CertFile, "client-nats-cert-file", env("CLIENT_NATS_CERT_FILE", ""), "business NATS mTLS client certificate")
 	f.StringVar(&s.ClientNATSOptions.KeyFile, "client-nats-key-file", env("CLIENT_NATS_KEY_FILE", ""), "business NATS mTLS client key")
+	f.StringVar(&s.ClientAuth, "client-auth", env("CLIENT_AUTH", "required"), "client HTTP/WS authentication: off, optional or required")
 	// Register string defaults so invalid environment values are rejected rather
 	// than silently replaced by defaults.
 	values := map[string]*string{}
@@ -76,6 +79,7 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 		{"replication-lease", "REPLICATION_LEASE", "30s"},
 		{"replication-standby-interval", "REPLICATION_STANDBY_INTERVAL", "5s"},
 		{"client-http", "CLIENT_HTTP", "true"}, {"client-nats", "CLIENT_NATS", "false"},
+		{"client-token-expiry", "CLIENT_TOKEN_EXPIRY", "1h"},
 	} {
 		p := new(string)
 		f.StringVar(p, v.name, env(v.key, v.def), v.key)
@@ -92,11 +96,21 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 		return s, err
 	}
 	// An explicit flag overrides the environment, including an invalid value.
+	clientAuthConfigured := env("CLIENT_AUTH", "") != ""
 	f.Visit(func(v *flag.Flag) {
 		if v.Name == "read-only" {
 			readOnlyErr = nil
 		}
+		if v.Name == "client-auth" {
+			clientAuthConfigured = true
+		}
 	})
+	// Edge management writes are disabled, so console users (other than the
+	// bootstrap admin) cannot be created locally. Preserve anonymous edge
+	// clients unless the deployment explicitly opts into required auth.
+	if s.Role == "edge" && !clientAuthConfigured {
+		s.ClientAuth = "optional"
+	}
 	if readOnlyErr != nil {
 		return s, fmt.Errorf("read-only must be boolean")
 	}
@@ -106,7 +120,7 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	if f.NArg() != 0 {
 		return s, fmt.Errorf("unexpected argument %q", f.Arg(0))
 	}
-	for name, p := range map[string]*time.Duration{"poll-interval": &s.PollInterval, "sync-failure-timeout": &s.SyncFailureTimeout, "jwt-expiry": &s.JWTExpiry, "cleanup-interval": &s.CleanupInterval, "event-retention": &s.EventRetention, "replication-lease": &s.ReplicationLease, "replication-standby-interval": &s.ReplicationStandbyInterval} {
+	for name, p := range map[string]*time.Duration{"poll-interval": &s.PollInterval, "sync-failure-timeout": &s.SyncFailureTimeout, "jwt-expiry": &s.JWTExpiry, "cleanup-interval": &s.CleanupInterval, "event-retention": &s.EventRetention, "replication-lease": &s.ReplicationLease, "replication-standby-interval": &s.ReplicationStandbyInterval, "client-token-expiry": &s.ClientTokenExpiry} {
 		v, err := time.ParseDuration(*values[name])
 		if err != nil || v <= 0 {
 			return s, fmt.Errorf("%s must be a positive duration", name)
@@ -136,6 +150,14 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	}
 	if s.Database != "postgres" && s.Database != "mysql" {
 		return s, fmt.Errorf("database must be postgres or mysql")
+	}
+	switch s.ClientAuth {
+	case "off", "optional", "required":
+	default:
+		return s, fmt.Errorf("client-auth must be off, optional or required")
+	}
+	if !s.Migrate && s.ClientNATS && s.ClientAuth != "off" {
+		return s, fmt.Errorf("client-auth applies to HTTP and WebSocket; use client-auth=off with the NATS business transport")
 	}
 	if s.DSN == "" {
 		return s, fmt.Errorf("dsn is required")

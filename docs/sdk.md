@@ -1,6 +1,6 @@
 # Go / Python SDK
 
-SDK 只读取配置，不使用 admin 账号或 JWT。需要提前在控制台发布配置。
+SDK 只读取配置。需要提前在控制台发布配置，并为应用使用的账号授予对应 namespace/group 的 `config.read`。服务端默认要求客户端认证；SDK 在设置账号后自动登录、缓存短期令牌，并在 401 时重新登录一次。升级到默认 `required` 的部署前，已有的匿名客户端需要配置账号，或由运维临时设为 `optional`/`off`。
 
 ## Go
 
@@ -27,6 +27,8 @@ func main() {
     client, err := confhub.New(confhub.Options{
         Addresses: []string{"http://192.168.20.101:8080"},
         Tags: map[string]string{"env": "production"},
+        Username: "billing",      // 与控制台用户相同；Account 是别名，二者只需设置一个
+        Password: "…",
         CacheDir: "./confhub-cache", // 省略时只使用内存缓存
     })
     if err != nil { panic(err) }
@@ -59,7 +61,7 @@ func main() {
 }
 ```
 
-`Get` 的错误可用 `errors.Is` 判断 `ErrNotFound`、`ErrUnavailable`、`ErrClosed` 和 context 取消。不存在时返回删除快照及 `ErrNotFound`。`Stop()` 发起关闭而不等待回调退出，可在回调内调用；`Wait(ctx)` 在 context 时限内等待关闭完成，但不会主动关闭客户端。`Close(ctx)` 等价于先 `Stop()` 再 `Wait(ctx)`。回调必须响应其 context，不要在回调内等待 `Wait` 或 `Close` 完成。关闭后读取、订阅及取消订阅返回 `ErrClosed`；活动客户端重复取消同一订阅不会报错。异步缓存/回调异常通过 `client.Errors()` 的有界通道报告。
+`Get` 的错误可用 `errors.Is` 判断 `ErrNotFound`、`ErrUnavailable`、`ErrClosed`、`ErrUnauthorized`、`ErrForbidden` 和 context 取消。`ErrForbidden` 表示账号没有该 namespace/group 的读取授权；`ErrUnauthorized` 表示账号、密码或令牌无效。不存在时返回删除快照及 `ErrNotFound`。`Stop()` 发起关闭而不等待回调退出，可在回调内调用；`Wait(ctx)` 在 context 时限内等待关闭完成，但不会主动关闭客户端。`Close(ctx)` 等价于先 `Stop()` 再 `Wait(ctx)`。回调必须响应其 context，不要在回调内等待 `Wait` 或 `Close` 完成。关闭后读取、订阅及取消订阅返回 `ErrClosed`；活动客户端重复取消同一订阅不会报错。异步缓存/回调异常通过 `client.Errors()` 的有界通道报告。
 
 ### Go 订阅选项
 
@@ -76,6 +78,10 @@ initial, err := client.SubscribeWithOptions(lifetime, key, confhub.SubscribeOpti
 _ = initial
 _ = err
 ```
+
+客户端令牌只证明密码已通过校验；每次 HTTP 读取和 WebSocket 订阅仍按账号当前授权检查。禁用账号或修改授权通常会在数秒内生效，WebSocket 会因账号 revision 变化而断开并由 SDK 重建订阅。令牌到期也会触发重连和重新登录。使用明文 HTTP 时密码和令牌没有传输保护。
+
+Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket；与 `Options.NATS` 同时设置会返回错误。NATS 的授权由 Broker 的 mTLS 和 subject ACL 完成。
 
 此接口合并初始读取与订阅注册，不需要先调用 `Get`；多地址故障切换仍可能产生多个 HTTP 请求。返回注册时的初始快照，后续通知可能在方法返回前开始执行。若应用需要依赖返回的初始内容处理通知，应在回调中等待初始内容完成初始化。替换失败保留原订阅；成功替换会取消原回调的 context，已经进入的原回调可能继续完成。传入 context 管理整个订阅生命周期，不应使用仅供一次读取的短超时 context。
 
@@ -95,7 +101,7 @@ uv pip install --python sdk/python/.venv/bin/python -e './sdk/python[dev]'
 同步接口：
 
 ```python
-from confhub import Client, Key, NotFound, Unavailable
+from confhub import Client, Forbidden, Key, NotFound, Unauthorized, Unavailable
 
 def changed(value):
     if value.deleted:
@@ -106,6 +112,8 @@ def changed(value):
 with Client(
     ["http://192.168.20.101:8080"],
     tags={"env": "production"},
+    username="billing",       # account= 是等价的别名
+    password="…",
     cache_dir="./confhub-cache",
 ) as client:
     key = Key("service.yaml")
@@ -120,7 +128,7 @@ with Client(
 
 ```python
 import asyncio
-from confhub import AsyncClient, Key
+from confhub import AsyncClient, Forbidden, Key, Unauthorized
 
 async def changed(value):
     if value.deleted:
@@ -132,6 +140,8 @@ async def main():
     async with AsyncClient(
         ["http://192.168.20.101:8080", "http://192.168.20.102:8080"],
         tags={"env": "production"},
+        account="billing",        # 与 username= 二选一；都提供时必须相同
+        password="…",
         cache_dir="./confhub-cache",
     ) as client:
         key = Key("service.yaml", namespace="public", group="DEFAULT_GROUP")
@@ -146,7 +156,7 @@ asyncio.run(main())
 
 异步客户端在首次使用的 event loop 上运行。同步入口拥有独立后台 event loop，不调用 `asyncio.run`，可在已有 event loop 的程序中构造；若在协程内调用同步方法，使用 `asyncio.to_thread`，避免阻塞应用线程。同步和异步回调都支持：同步回调在工作线程执行，异步回调在 SDK event loop 执行。回调与网络接收独立，异步回调应使用异步 I/O，同步回调应及时返回。关闭会取消回调任务；已经执行中的同步函数无法被 Python 强制终止。
 
-Python 不存在抛出 `NotFound`（带 `snapshot`），无服务器且无缓存抛出 `Unavailable`，关闭后抛出 `Closed`。异步缓存/回调异常可从 `AsyncClient.errors` 获取。
+Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓存抛出 `Unavailable`，关闭后抛出 `Closed`。账号密码错误抛出 `Unauthorized`，没有目标 namespace/group 的读取授权抛出 `Forbidden`。`Client` 和 `AsyncClient` 都接受 `account`、`username`、`password` 关键字参数；配置了凭证但 Broker/服务器不可达时，仍按原有规则尝试内存或磁盘缓存。异步缓存/回调异常可从 `AsyncClient.errors` 获取。
 
 ## NATS mTLS
 

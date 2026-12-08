@@ -123,3 +123,11 @@ class NotFound(Exception):
 
 class Closed(Exception):
     """The client has been closed."""
+
+
+class Unauthorized(Exception):
+    """The server rejected the client credentials."""
+
+
+class Forbidden(Exception):
+    """The authenticated account cannot read the requested configuration."""

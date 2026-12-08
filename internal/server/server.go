@@ -30,13 +30,18 @@ type Options struct {
 	ReadOnly             bool
 	DisableClientHTTP    bool
 	ClientNATSReady      func() bool
+	ClientAuth           string
+	ClientTokenExpiry    time.Duration
+	ClientUserCacheTTL   time.Duration
 }
 type Server struct {
-	hub              *syncer.Hub
-	store            *storage.Store
-	options          Options
-	router           *gin.Engine
-	replicationSlots chan struct{}
+	hub               *syncer.Hub
+	store             *storage.Store
+	options           Options
+	router            *gin.Engine
+	replicationSlots  chan struct{}
+	clientUsers       *clientUserCache
+	clientCredentials *clientCredentialCache
 }
 
 func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error) {
@@ -46,6 +51,13 @@ func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error
 	if len(options.JWTSecret) < 32 || options.JWTExpiry <= 0 {
 		return nil, errors.New("JWT secret must contain at least 32 bytes and expiry must be positive")
 	}
+	switch options.ClientAuth {
+	case "", ClientAuthOff:
+		options.ClientAuth = ClientAuthOff
+	case ClientAuthOptional, ClientAuthRequired:
+	default:
+		return nil, errors.New("client auth must be off, optional or required")
+	}
 	if options.Edge {
 		store.DisableManagementWrites()
 	}
@@ -53,6 +65,8 @@ func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error
 	r := gin.New()
 	r.SetTrustedProxies(nil)
 	s := &Server{store: store, hub: hub, options: options, router: r, replicationSlots: make(chan struct{}, 128)}
+	s.clientUsers = newClientUserCache(options.ClientUserCacheTTL)
+	s.clientCredentials = newClientCredentialCache(options.JWTSecret, s.clientUsers)
 	if options.ReadOnly {
 		store.DisableWrites()
 	}
@@ -93,8 +107,9 @@ func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error
 		r.GET("/api/replication/watch", s.replicate)
 	}
 	if !options.DisableClientHTTP {
-		r.GET("/api/client/config", s.clientGet)
-		r.GET("/api/client/watch", s.watch)
+		r.POST("/api/client/login", s.clientLogin)
+		r.GET("/api/client/config", s.clientAuthenticate, s.clientGet)
+		r.GET("/api/client/watch", s.clientAuthenticate, s.watch)
 	}
 	r.GET("/health/live", func(c *gin.Context) { c.Status(200) })
 	r.GET("/health/ready", func(c *gin.Context) {

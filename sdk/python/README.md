@@ -16,6 +16,25 @@ with Client(["http://localhost:8080"]) as client:
 
 完整示例与回调、缓存语义见仓库 [docs/sdk.md](../../docs/sdk.md)。
 
+## 客户端认证
+
+服务端默认要求客户端使用控制台账号认证。给 `Client` 或 `AsyncClient` 传入 `username=` 和 `password=`（`account=` 是用户名的别名）即可；SDK 自动登录、缓存短期令牌并在 401 时重新登录一次。
+
+```python
+import os
+
+from confhub import Client, Key
+
+with Client(
+    ["https://confhub.example.com"],
+    username="billing",
+    password=os.environ["CONFHUB_PASSWORD"],
+) as client:
+    print(client.get(Key("service.yaml")).content)
+```
+
+账号必须拥有目标 namespace/group 的 `config.read`；无权限抛出 `Forbidden`，凭证无效抛出 `Unauthorized`。凭证只适用于 HTTP/WebSocket；NATS 传输使用 Broker mTLS 和 subject ACL，不能同时设置账号。明文 HTTP 会暴露密码和令牌；生产环境应使用 HTTPS。
+
 ## 可选 NATS 业务配置传输
 
 ```sh

@@ -27,7 +27,8 @@ func (s *Server) sessionCookieName() string {
 
 type userClaims struct {
 	jwt.RegisteredClaims
-	AuthVersion int64 `json:"auth_version"`
+	AuthVersion int64  `json:"auth_version"`
+	Kind        string `json:"kind,omitempty"`
 }
 
 func (s *Server) sameOrigin(c *gin.Context) {
@@ -58,7 +59,7 @@ func (s *Server) authenticate(c *gin.Context) {
 	}
 	claims := &userClaims{}
 	token, err := jwt.ParseWithClaims(cookie.Value, claims, func(t *jwt.Token) (any, error) { return []byte(s.options.JWTSecret), nil }, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired(), jwt.WithIssuer("confhub"))
-	if err != nil || !token.Valid || claims.Subject == "" || claims.AuthVersion < 1 {
+	if err != nil || !token.Valid || claims.Subject == "" || claims.AuthVersion < 1 || claims.Kind == "client" {
 		c.AbortWithStatus(401)
 		return
 	}
@@ -108,7 +109,7 @@ func (s *Server) login(c *gin.Context) {
 	}
 	auditUser(c, user)
 	now := time.Now()
-	claims := userClaims{RegisteredClaims: jwt.RegisteredClaims{Subject: user.ID, Issuer: "confhub", IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(s.options.JWTExpiry))}, AuthVersion: user.AuthVersion}
+	claims := userClaims{RegisteredClaims: jwt.RegisteredClaims{Subject: user.ID, Issuer: "confhub", IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(s.options.JWTExpiry))}, AuthVersion: user.AuthVersion, Kind: "admin"}
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(s.options.JWTSecret))
 	if err != nil {
 		s.respond(c, nil, err)
@@ -130,6 +131,7 @@ func (s *Server) password(c *gin.Context) {
 	user := currentUser(c)
 	err := s.store.ChangePassword(c.Request.Context(), user.ID, user.AuthVersion, body.Old, body.New)
 	if err == nil {
+		s.clientUsers.invalidate(user.ID)
 		s.setCookie(c, "", -1)
 		slog.Info("password changed", "user_id", user.ID)
 	}

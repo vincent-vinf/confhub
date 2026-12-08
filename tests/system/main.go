@@ -97,6 +97,9 @@ type runner struct {
 	writers, clients, configs, rounds             int
 	seed                                          int64
 	python, worker, control, controlToken, output string
+	clientToken, clientPassword                   string
+	clientUser                                    testUser
+	clientAnonymous                               bool
 	report                                        report
 	mu                                            sync.Mutex
 }
@@ -236,7 +239,11 @@ func closeSDK(c *sdk.Client) {
 	must(c.Close(ctx))
 }
 func (r *runner) sdk(addresses []string, tags map[string]string, cache string) *sdk.Client {
-	c, err := sdk.New(sdk.Options{Addresses: addresses, Tags: tags, CacheDir: cache, Timeout: time.Second})
+	options := sdk.Options{Addresses: addresses, Tags: tags, CacheDir: cache, Timeout: time.Second}
+	if r.clientToken != "" {
+		options.Username, options.Password = r.clientUser.Username, r.clientPassword
+	}
+	c, err := sdk.New(options)
 	must(err)
 	return c
 }
@@ -476,6 +483,7 @@ func run() (exitCode int) {
 			r.call(0, "POST", "/api/admin/namespaces/"+r.namespace+"/groups", object{"name": g}, nil)
 			r.groups = append(r.groups, g)
 		}
+		r.clientLogin()
 	})
 	if r.report.Results[0].Error == "" {
 		for _, name := range selected {

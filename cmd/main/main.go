@@ -96,7 +96,7 @@ func run() error {
 		worker = replication.NewWorker(store, dial, options.ReplicationLease, options.ReplicationStandbyInterval)
 	}
 	hub := syncer.New(source, syncer.Options{PollInterval: options.PollInterval, FailureTimeout: options.SyncFailureTimeout, CacheBytes: options.CacheBytes})
-	serverOptions := server.Options{JWTSecret: options.JWTSecret, JWTExpiry: options.JWTExpiry, CookieSecure: options.CookieSecure || consoleTLS != nil, StaticDir: options.StaticDir, ReadOnly: options.ReadOnly, Edge: options.Role == "edge", Context: ctx, ReplicationWorker: worker, ReplicationPublisher: publisher, DisableClientHTTP: !options.ClientHTTP}
+	serverOptions := server.Options{JWTSecret: options.JWTSecret, JWTExpiry: options.JWTExpiry, CookieSecure: options.CookieSecure || consoleTLS != nil, StaticDir: options.StaticDir, ReadOnly: options.ReadOnly, Edge: options.Role == "edge", Context: ctx, ReplicationWorker: worker, ReplicationPublisher: publisher, DisableClientHTTP: !options.ClientHTTP, ClientAuth: options.ClientAuth, ClientTokenExpiry: options.ClientTokenExpiry}
 	if clientNATS != nil {
 		serverOptions.ClientNATSReady = clientNATS.Ready
 	}
@@ -156,7 +156,7 @@ func run() error {
 			result <- httpServer.ListenAndServe()
 		}
 	}()
-	slog.Info("service started", "version", version, "listen", options.Listen, "database", options.Database, "role", options.Role, "read_only", options.ReadOnly, "https", consoleTLS != nil, "client_http", options.ClientHTTP, "client_nats", options.ClientNATS)
+	slog.Info("service started", "version", version, "listen", options.Listen, "database", options.Database, "role", options.Role, "read_only", options.ReadOnly, "https", consoleTLS != nil, "client_http", options.ClientHTTP, "client_nats", options.ClientNATS, "client_auth", options.ClientAuth)
 	select {
 	case <-ctx.Done():
 	case err = <-result:

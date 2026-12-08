@@ -450,6 +450,7 @@ def main():
             "CGO_ENABLED": "1",
             "CONFHUB_ADMIN_PASSWORD": secrets.token_hex(16),
             "CONFHUB_JWT_SECRET": secrets.token_hex(32),
+            "CONFHUB_CLIENT_AUTH": "off",
             "CONFHUB_CLEANUP_INTERVAL": "200ms",
             "CONFHUB_EVENT_RETENTION": "2s",
             "CONFHUB_STATIC_DIR": str(ROOT / "frontend/dist"),
