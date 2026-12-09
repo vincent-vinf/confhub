@@ -14,45 +14,44 @@ from unittest.mock import patch
 
 from confhub import (
     AsyncClient,
+    BadRequest,
     Closed,
     Forbidden,
     Key,
     NATSOptions,
     NotFound,
     Snapshot,
+    TooLarge,
     Unauthorized,
     Unavailable,
 )
 
-
-def frame(marker: bytes, offset: int, payload: bytes) -> bytes:
-    return marker + offset.to_bytes(4, "big") + payload
+MAX_REPLY = 768 << 10
 
 
-def snapshot_frames(raw: bytes):
-    data_per_frame = (32 << 10) - 5
-    for offset in range(0, len(raw), data_per_frame):
-        end = offset + data_per_frame
-        yield frame(b"C" if end < len(raw) else b"F", offset, raw[offset:end])
+def reply(status: str, snapshot: Snapshot | None = None) -> bytes:
+    envelope: dict[str, object] = {"status": status}
+    if snapshot is not None:
+        envelope["snapshot"] = snapshot.to_dict()
+    return json.dumps(envelope).encode()
 
 
 class NATSOptionsTest(unittest.TestCase):
     def test_validation(self):
-        options = NATSOptions("ca.pem", "cert.pem", "key.pem", "_INBOX.app-1_")
+        with self.assertRaises(TypeError):
+            NATSOptions("ca.pem", "cert.pem", "key.pem")
+        options = NATSOptions("ca.pem", "cert.pem", "key.pem", app="app-1_")
         self.assertEqual(options.subject, "confhub.client.v1.get")
+        self.assertEqual(options.request_subject, "confhub.client.v1.get.app-1_")
+        self.assertEqual(options.inbox_prefix, "_INBOX.confhub.app-1_")
         self.assertEqual(options.poll_interval, 2)
-        replace(options, inbox_prefix="_INBOX." + "a" * 152)
-        for prefix in (
-            "",
-            "_INBOX",
-            "_INBOX.a.b",
-            "_INBOX.*",
-            "_INBOX.foo\n",
-            "_INBOX.α",
-            "_INBOX." + "a" * 153,
-        ):
-            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
-                replace(options, inbox_prefix=prefix)
+        self.assertEqual(
+            replace(options, subject="custom.get").request_subject, "custom.get.app-1_"
+        )
+        replace(options, app="a" * 64)
+        for app in ("", "_INBOX.app", "a.b", "*", ">", "foo\n", "α", "a" * 65):
+            with self.subTest(app=app), self.assertRaises(ValueError):
+                replace(options, app=app)
         replace(options, subject="a" * 128)
         replace(options, subject="CONFHUB-v1._get")
         for subject in (
@@ -87,6 +86,17 @@ class NATSOptionsTest(unittest.TestCase):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 AsyncClient([address], nats=options)
 
+    def test_rejects_nats_credentials(self):
+        options = NATSOptions("ca.pem", "cert.pem", "key.pem", app="app")
+        for credentials in (
+            {"account": "reader"},
+            {"username": "reader"},
+            {"password": "secret"},
+            {"username": "reader", "password": "secret"},
+        ):
+            with self.subTest(fields=tuple(credentials)), self.assertRaises(ValueError):
+                AsyncClient(["tls://broker:4222"], nats=options, **credentials)
+
 
 @unittest.skipUnless(
     importlib.util.find_spec("nats") and shutil.which("nats-server") and shutil.which("openssl"),
@@ -113,6 +123,8 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 "1",
                 "-subj",
                 f"/CN={ca}",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
                 "-keyout",
                 f"{ca}.key",
                 "-out",
@@ -164,13 +176,14 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.root / "ca.pem",
             self.root / "client.pem",
             self.root / "client.key",
-            "_INBOX.app",
+            app="app",
             subject="custom.confhub",
             poll_interval=0.1,
         )
         self.config = self.root / f"nats-{self.port}.conf"
         self.config.write_text(
             f"listen: 127.0.0.1:{self.port}\n"
+            "max_payload: 1048576\n"
             f'tls {{ cert_file: "{self.root / "server.pem"}"; key_file: "{self.root / "server.key"}"; '
             f'ca_file: "{self.root / "ca.pem"}"; verify: true; min_version: "1.2" }}\n'
         )
@@ -210,7 +223,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         context.load_cert_chain(self.options.cert_file, self.options.key_file)
         connection = await nats.connect(self.address, tls=context)
         self.addAsyncCleanup(connection.close)
-        await connection.subscribe(self.options.request_subject, cb=callback(connection))
+        await connection.subscribe("custom.confhub.app", cb=callback(connection))
         await connection.flush()
         return connection
 
@@ -226,11 +239,9 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 requests.put_nowait(json.loads(message.data))
                 replies.add(message.reply)
                 if current is None:
-                    await connection.publish(message.reply, b"E")
+                    await connection.publish(message.reply, reply("unavailable"))
                     return
-                raw = json.dumps(current.to_dict()).encode()
-                for chunk in snapshot_frames(raw):
-                    await connection.publish(message.reply, chunk)
+                await connection.publish(message.reply, reply("ok", current))
 
             return handler
 
@@ -264,42 +275,70 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                     await client.get(key)
                 await client.unsubscribe(key)
                 self.assertGreaterEqual(len(replies), 5)
-                self.assertTrue(all(reply.startswith("_INBOX.app.") for reply in replies))
+                for subject in replies:
+                    self.assertRegex(
+                        subject, r"^_INBOX\.confhub\.app\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"
+                    )
             with self.assertRaises(Closed):
                 await client.get(key)
 
-    async def test_credentials_and_authentication_errors(self):
+    async def test_status_errors_bypass_cache_and_poll_recovers(self):
         key = Key("demo")
         live = Snapshot(key, 1, "id", 1, 1, "private", "text")
-        marker: bytes | None = b"A"
+        status = "ok"
+        current = live
         requests = []
+        events = asyncio.Queue()
 
         def respond(connection):
             async def handler(message):
                 requests.append(json.loads(message.data))
-                if marker is None:
-                    await connection.publish(
-                        message.reply, frame(b"F", 0, json.dumps(live.to_dict()).encode())
-                    )
-                else:
-                    await connection.publish(message.reply, marker)
+                body = reply(status, current) if status == "ok" else reply(status)
+                await connection.publish(message.reply, body)
 
             return handler
 
+        async def callback(value):
+            events.put_nowait(value)
+
         await self.responder(respond)
-        async with AsyncClient(
-            [self.address], username="reader", password="secret", nats=self.options
-        ) as client:
-            with self.assertRaises(Unauthorized):
-                await client.get(key)
-            marker = None
+        cache_dir = self.root / "status-cache"
+        async with AsyncClient([self.address], nats=self.options, cache_dir=cache_dir) as client:
             self.assertEqual(await client.get(key), live)
-            marker = b"D"
-            with self.assertRaises(Forbidden):
-                await client.get(key)
+        errors = {
+            "unauthorized": Unauthorized,
+            "forbidden": Forbidden,
+            "too_large": TooLarge,
+            "bad_request": BadRequest,
+        }
+        for status, error_type in errors.items():
+            with self.subTest(disk=status):
+                async with AsyncClient(
+                    [self.address], nats=self.options, cache_dir=cache_dir
+                ) as client:
+                    with self.assertRaises(error_type):
+                        await client.get(key)
+        status = "ok"
+        async with AsyncClient([self.address], nats=self.options, cache_dir=cache_dir) as client:
+            await client.subscribe(key, callback)
+            self.assertEqual(await asyncio.wait_for(events.get(), 1), live)
+            for status, error_type in errors.items():
+                with self.subTest(memory_and_poll=status):
+                    with self.assertRaises(error_type):
+                        await client.get(key)
+                    while not client.errors.empty():
+                        client.errors.get_nowait()
+                    self.assertIsInstance(
+                        await asyncio.wait_for(client.errors.get(), 1), error_type
+                    )
+            current = replace(live, sequence=2, version=2, content="recovered")
+            status = "ok"
+            self.assertEqual(await asyncio.wait_for(events.get(), 1), current)
         self.assertTrue(requests)
-        self.assertEqual(requests[0]["username"], "reader")
-        self.assertEqual(requests[0]["password"], "secret")
+        for request in requests:
+            self.assertNotIn("account", request)
+            self.assertNotIn("username", request)
+            self.assertNotIn("password", request)
 
     async def test_disk_cache_is_scoped_by_nats_authentication_identity(self):
         key = Key("demo")
@@ -308,8 +347,8 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
         def respond(connection):
             async def handler(message):
-                reply = frame(b"F", 0, json.dumps(live.to_dict()).encode()) if answer else b"E"
-                await connection.publish(message.reply, reply)
+                body = reply("ok", live) if answer else reply("unavailable")
+                await connection.publish(message.reply, body)
 
             return handler
 
@@ -329,49 +368,75 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         shutil.copyfile(self.root / "client-alt.key", copy_key)
         for isolated in (
             copied,
-            replace(self.options, inbox_prefix="_INBOX.different"),
+            replace(self.options, app="different"),
             replace(self.options, subject="other.subject"),
         ):
             async with AsyncClient([self.address], nats=isolated, cache_dir=cache_dir) as client:
                 with self.assertRaises(Unavailable):
                     await client.get(key)
 
-    async def test_rejects_bad_frames_and_oversized_responses(self):
+    async def test_rejects_bad_envelopes_and_enforces_reply_limit(self):
         key = Key("demo")
         live = Snapshot(key, 1, "id", 1, 1, "secret", "text")
-        wrong_key = replace(live, key=Key("other"))
-        frames = ()
+        body = b""
 
         def respond(connection):
             async def handler(message):
-                for frame in frames:
-                    await connection.publish(message.reply, frame)
+                await connection.publish(message.reply, body)
 
             return handler
 
         await self.responder(respond)
-        raw = json.dumps(live.to_dict()).encode()
-        prefix = frame(b"C", 0, raw[:10])
         async with AsyncClient([self.address], timeout=0.5, nats=self.options) as client:
             for name, invalid in {
-                "error": [b"E"],
-                "error with body": [frame(b"E", 0, raw)],
-                "short header": [b"F\x00\x00\x00"],
-                "legacy frame": [b"F" + raw],
-                "missing final": [prefix],
-                "empty continuation": [frame(b"C", 0, b""), frame(b"F", 0, raw)],
-                "unknown marker": [frame(b"X", 0, raw)],
-                "oversized frame": [frame(b"F", 0, (b" " * ((32 << 10) - 4 - len(raw))) + raw)],
-                "wrong key": [frame(b"F", 0, json.dumps(wrong_key.to_dict()).encode())],
-                "oversized assembled JSON": list(snapshot_frames((b" " * (8 << 20)) + raw)),
-                "duplicate": [prefix, prefix, frame(b"F", 10, raw[10:])],
-                "gap": [prefix, frame(b"F", 11, raw[10:])],
-                "out of order": [frame(b"C", 10, raw[10:20]), prefix, frame(b"F", 20, raw[20:])],
-                "replacement starts at zero": [prefix, frame(b"F", 0, raw)],
+                "legacy marker": b"E",
+                "invalid JSON": b"{",
+                "non-object": b"[]",
+                "missing status": b"{}",
+                "unknown status": reply("unknown"),
+                "missing snapshot": reply("ok"),
+                "wrong key": reply("ok", replace(live, key=Key("other"))),
             }.items():
-                frames = invalid
+                body = invalid
                 with self.subTest(case=name), self.assertRaises(Unavailable):
                     await client.get(key)
+            raw = reply("ok", live)
+            body = raw.ljust(MAX_REPLY)
+            self.assertEqual(await client.get(key), live)
+            body += b" "
+            with self.assertRaises(TooLarge):
+                await client.get(key)
+
+    async def test_broker_denials_do_not_use_warm_disk_cache(self):
+        key = Key("broker-denials")
+        live = Snapshot(key, 1, "id", 1, 1, "private", "text")
+
+        def respond(connection):
+            async def handler(message):
+                await connection.publish(message.reply, reply("ok", live))
+
+            return handler
+
+        await self.responder(respond)
+        cache_dir = self.root / "broker-denials-cache"
+        async with AsyncClient([self.address], nats=self.options, cache_dir=cache_dir) as client:
+            self.assertEqual(await client.get(key), live)
+
+        base = self.config.read_text().replace("verify: true", "verify_and_map: true")
+        for identity, error in (("CN=unmapped", Unauthorized), ("CN=client", Forbidden)):
+            with self.subTest(identity=identity):
+                await self.stop_broker(self.process)
+                self.config.write_text(
+                    base + f'authorization {{ users: [{{ user: "{identity}"; '
+                    f'permissions: {{ publish: {{ deny: ["{self.options.request_subject}"] }} }}'
+                    " }] }\n"
+                )
+                await self.start_broker()
+                async with AsyncClient(
+                    [self.address], nats=self.options, cache_dir=cache_dir, timeout=0.5
+                ) as client:
+                    with self.assertRaises(error):
+                        await client.get(key)
 
     async def test_verifies_private_ca_and_broker_name(self):
         for address, options in (
@@ -393,9 +458,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             async def handler(message):
                 seen.set()
                 if answer:
-                    await connection.publish(
-                        message.reply, frame(b"F", 0, json.dumps(value.to_dict()).encode())
-                    )
+                    await connection.publish(message.reply, reply("ok", value))
 
             return handler
 

@@ -257,7 +257,7 @@ func TestClientPermissionsApplyToWebSocketSubscriptions(t *testing.T) {
 	}
 }
 
-func TestClientNATSUsesConsoleCredentialsAndGrants(t *testing.T) {
+func TestClientNATSUsesMappedAccountAndGrants(t *testing.T) {
 	store := testutil.Store(t)
 	ctx := context.Background()
 	for _, namespace := range []string{"dev", "prod"} {
@@ -271,37 +271,39 @@ func TestClientNATSUsesConsoleCredentialsAndGrants(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := store.CreateUser(ctx, "reader", "reader-password", storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "dev", Group: "apps", Access: "read"}}}); err != nil {
+	reader, err := store.CreateUser(ctx, "reader", "reader-password", storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "dev", Group: "apps", Access: "read"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := server.New(store, nil, server.Options{JWTSecret: clientAuthSecret, JWTExpiry: time.Hour, ClientAuth: server.ClientAuthOff, ClientUserCacheTTL: time.Millisecond})
+	if err != nil {
 		t.Fatal(err)
 	}
 	dev := config.Key{Namespace: "dev", Group: "apps", Name: "app"}
 	prod := config.Key{Namespace: "prod", Group: "apps", Name: "app"}
-	for _, tc := range []struct {
-		name     string
-		mode     string
-		username string
-		password string
-		key      config.Key
-		wantErr  error
-		content  string
-	}{
-		{"required anonymous", server.ClientAuthRequired, "", "", dev, clientnats.ErrUnauthorized, ""},
-		{"required wrong password", server.ClientAuthRequired, "reader", "wrong", dev, clientnats.ErrUnauthorized, ""},
-		{"required allowed", server.ClientAuthRequired, "reader", "reader-password", dev, nil, "dev"},
-		{"required denied namespace", server.ClientAuthRequired, "reader", "reader-password", prod, clientnats.ErrForbidden, ""},
-		{"optional anonymous", server.ClientAuthOptional, "", "", dev, nil, "dev"},
-		{"optional bad credentials", server.ClientAuthOptional, "reader", "wrong", dev, clientnats.ErrUnauthorized, ""},
-		{"off ignores credentials", server.ClientAuthOff, "reader", "wrong", prod, nil, "prod"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			app, err := server.New(store, nil, server.Options{JWTSecret: clientAuthSecret, JWTExpiry: time.Hour, ClientAuth: tc.mode, ClientUserCacheTTL: time.Millisecond})
-			if err != nil {
-				t.Fatal(err)
-			}
-			value, err := app.ClientNATSConfig(ctx, tc.key, nil, tc.username, tc.password)
-			if !errors.Is(err, tc.wantErr) || value.Content != tc.content {
-				t.Fatalf("value=%q error=%v, want content=%q error=%v", value.Content, err, tc.content, tc.wantErr)
-			}
-		})
+	check := func(key config.Key, userID, content string, wantErr error) {
+		t.Helper()
+		value, err := app.ClientNATSConfig(ctx, key, nil, userID)
+		if !errors.Is(err, wantErr) || value.Content != content {
+			t.Fatalf("value=%q error=%v, want content=%q error=%v", value.Content, err, content, wantErr)
+		}
 	}
+	// Switching HTTP auth off must not allow anonymous or unrestricted NATS.
+	check(dev, "", "", clientnats.ErrUnauthorized)
+	check(dev, "12345678-1234-1234-1234-123456789abc", "", clientnats.ErrUnauthorized)
+	check(dev, reader.ID, "dev", nil)
+	check(prod, reader.ID, "", clientnats.ErrForbidden)
+
+	reader, err = store.UpdateUser(ctx, reader.ID, reader.Revision, storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "prod", Group: "apps", Access: "read"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Millisecond) // expire the deliberately short account snapshot cache
+	check(dev, reader.ID, "", clientnats.ErrForbidden)
+	check(prod, reader.ID, "prod", nil)
+	if _, err := store.UpdateUser(ctx, reader.ID, reader.Revision, storage.UserInput{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Millisecond)
+	check(prod, reader.ID, "", clientnats.ErrUnauthorized)
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,6 +16,18 @@ import (
 	"github.com/vincent-vinf/confhub/internal/config"
 )
 
+const (
+	exampleUser     = "d5281167-6faf-46b7-adf7-ef2aa14c91c8"
+	anotherUser     = "51c7024c-04a3-4505-a8d6-65054c7a58b7"
+	fixtureAccounts = "example_app:" + exampleUser + ",another_app:" + anotherUser
+	exampleRequest  = `{"key":{"namespace":"public","group":"DEFAULT_GROUP","name":"svc"},"tags":{"env":"gray"}}`
+	exampleSubject  = DefaultSubject + ".example_app"
+	exampleInbox    = "_INBOX.confhub.example_app"
+	exampleReply    = exampleInbox + ".connection.request"
+	anotherSubject  = DefaultSubject + ".another_app"
+	anotherInbox    = "_INBOX.confhub.another_app"
+)
+
 func TestRequireMTLSOptions(t *testing.T) {
 	for _, options := range []Options{
 		{URL: "nats://broker:4222", Subject: DefaultSubject},
@@ -26,83 +37,165 @@ func TestRequireMTLSOptions(t *testing.T) {
 		{URL: "tls://broker:4222", Subject: "client.>"},
 	} {
 		if _, err := New(options); err == nil {
-			t.Error("expected invalid options to fail")
+			t.Errorf("expected invalid options to fail: %+v", options)
 		}
 	}
 }
 
-const exampleRequest = `{"key":{"namespace":"public","group":"DEFAULT_GROUP","name":"svc"},"tags":{"env":"gray"}}`
-
-func fixtureResolve(_ context.Context, key config.Key, tags map[string]string, _, _ string) (config.Effective, error) {
-	if err := key.Validate(); err != nil {
-		return config.Effective{}, err
+func TestParseAccounts(t *testing.T) {
+	accounts, err := parseAccounts(fixtureAccounts)
+	if err != nil || len(accounts) != 2 || accounts["example_app"] != exampleUser || accounts["another_app"] != anotherUser {
+		t.Fatalf("wrong accounts: %v, %v", accounts, err)
 	}
-	if key.Name == "missing" {
-		return config.Effective{Key: key, Sequence: 42, Deleted: true}, nil
+	for _, bad := range []string{"", "example_app", "example_app:reader", "bad.app:" + exampleUser,
+		"example_app:00000000-0000-0000-0000-000000000000", fixtureAccounts + ",example_app:" + anotherUser, fixtureAccounts + ","} {
+		if _, err := parseAccounts(bad); err == nil {
+			t.Errorf("accepted invalid account binding %q", bad)
+		}
 	}
-	return config.Effective{Key: key, Sequence: 42, Revision: 2, Format: "text", Content: strings.Repeat(tags["env"], 300000)}, nil
 }
 
-func TestAuthenticationErrorsAndCredentials(t *testing.T) {
-	request := []byte(`{"key":{"namespace":"public","group":"DEFAULT_GROUP","name":"svc"},"tags":{},"username":"reader","password":"secret"}`)
+func TestReplyApp(t *testing.T) {
+	for _, tc := range []struct{ subject, reply, want string }{
+		{exampleSubject, exampleReply, "example_app"},
+		{anotherSubject, anotherInbox + ".conn-_1.REQ9", "another_app"},
+		{exampleSubject, anotherInbox + ".connection.request", ""},
+		{exampleSubject, exampleInbox + "_extra.connection.request", ""},
+		{exampleSubject, "_INBOX.example_app.connection.request", ""},
+		{exampleSubject, exampleInbox + ".connection", "example_app"},
+		{anotherSubject, anotherInbox + ".request", "another_app"},
+		{exampleSubject, exampleReply + ".extra", ""},
+		{exampleSubject, exampleInbox + "..request", ""},
+		{exampleSubject, exampleInbox + ".*.request", ""},
+		{exampleSubject, exampleInbox + ".connection.*", ""},
+		{exampleSubject, exampleInbox + ".connection.>", ""},
+		{exampleSubject, exampleInbox + ".connection.req+uest", ""},
+		{exampleSubject, exampleInbox + "." + strings.Repeat("x", 192) + ".request", ""},
+		{exampleSubject + ".extra", exampleReply, ""},
+		{"other.client.v1.get.example_app", exampleReply, ""},
+	} {
+		if app, ok := replyApp(tc.subject, DefaultSubject+".", tc.reply); ok != (tc.want != "") || ok && app != tc.want {
+			t.Errorf("replyApp(%q, %q) = %q, %t; want %q", tc.subject, tc.reply, app, ok, tc.want)
+		}
+	}
+}
+
+func TestResponseEnvelope(t *testing.T) {
+	const brokerLimit = 1 << 20
 	for _, tc := range []struct {
-		err    error
-		marker string
-	}{{ErrUnauthorized, "A"}, {ErrForbidden, "D"}, {errors.New("unavailable"), "E"}} {
-		var reply []byte
-		resolve := func(_ context.Context, _ config.Key, _ map[string]string, username, password string) (config.Effective, error) {
-			if username != "reader" || password != "secret" {
-				t.Fatalf("credentials not decoded: %q/%q", username, password)
+		name, request, content, status string
+		err                            error
+		resolved, deleted              bool
+		limit                          int64
+	}{
+		{name: "snapshot", content: strings.Repeat("gray", 150000), status: "ok", resolved: true},
+		{name: "tombstone", status: "ok", resolved: true, deleted: true},
+		{name: "unauthorized", status: "unauthorized", err: ErrUnauthorized, resolved: true},
+		{name: "forbidden", status: "forbidden", err: ErrForbidden, resolved: true},
+		{name: "unavailable", status: "unavailable", err: errors.New("storage down"), resolved: true},
+		{name: "invalid tags", status: "bad_request", err: config.ErrInvalid, resolved: true},
+		{name: "username", request: strings.TrimSuffix(exampleRequest, "}") + `,"username":"reader"}`, status: "bad_request"},
+		{name: "password", request: strings.TrimSuffix(exampleRequest, "}") + `,"password":"secret"}`, status: "bad_request"},
+		{name: "user ID", request: strings.TrimSuffix(exampleRequest, "}") + `,"user_id":"` + anotherUser + `"}`, status: "bad_request"},
+		{name: "trailing JSON", request: exampleRequest + ` {}`, status: "bad_request"},
+		{name: "encoded size", content: strings.Repeat("\n", 400000), status: "too_large", resolved: true},
+		{name: "broker size", content: strings.Repeat("g", 1000), status: "too_large", resolved: true, limit: 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := tc.request
+			if request == "" {
+				request = exampleRequest
 			}
-			return config.Effective{}, tc.err
-		}
-		respond(t.Context(), &nats.Msg{Reply: "_INBOX.example_app.1", Data: request}, resolve, maxFrame*2, func(_ string, data []byte) error {
-			reply = data
-			return nil
+			limit := tc.limit
+			if limit == 0 {
+				limit = brokerLimit
+			}
+			calls := 0
+			resolve := func(_ context.Context, key config.Key, tags map[string]string, userID string) (config.Effective, error) {
+				calls++
+				if key != (config.Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "svc"}) || tags["env"] != "gray" || userID != exampleUser {
+					t.Fatalf("unexpected resolver inputs: %+v, %v, %q", key, tags, userID)
+				}
+				return config.Effective{Key: key, Sequence: 42, Deleted: tc.deleted, Content: tc.content}, tc.err
+			}
+			var data []byte
+			publishes := 0
+			respond(t.Context(), &nats.Msg{Reply: exampleReply, Data: []byte(request)}, exampleUser, resolve, limit, func(subject string, payload []byte) error {
+				publishes++
+				if subject != exampleReply || int64(len(payload)) > limit {
+					t.Fatalf("invalid publish: subject %q, size %d", subject, len(payload))
+				}
+				data = payload
+				return nil
+			})
+			if publishes != 1 || calls > 1 || (calls == 1) != tc.resolved {
+				t.Fatalf("got %d publishes and %d resolver calls, want one publish and resolved=%t", publishes, calls, tc.resolved)
+			}
+			got := decodeEnvelope(t, data, tc.status)
+			if got != nil && (got.Content != tc.content || got.Deleted != tc.deleted || got.Sequence != 42 || got.Key.Name != "svc") {
+				t.Fatal("incorrect snapshot in response")
+			}
 		})
-		if string(reply) != tc.marker {
-			t.Fatalf("error %v produced %q, want %q", tc.err, reply, tc.marker)
-		}
 	}
 }
 
-func TestResponseFraming(t *testing.T) {
-	var wire []byte
-	frames := 0
-	reply := "_INBOX.example_app.1"
-	respond(t.Context(), &nats.Msg{Reply: reply, Data: []byte(exampleRequest)}, fixtureResolve, maxFrame*2, func(subject string, data []byte) error {
-		if subject != reply || len(data) > maxFrame || len(data) <= frameHeader || (data[0] != 'C' && data[0] != 'F') {
-			t.Fatalf("invalid frame: subject %q, size %d", subject, len(data))
-		}
-		if len(wire) != (maxFrame-frameHeader)*frames || int(binary.BigEndian.Uint32(data[1:frameHeader])) != len(wire) {
-			t.Fatal("incorrect byte offset or continuation after final frame")
-		}
-		frames++
-		wire = append(wire, data[frameHeader:]...)
-		return nil
-	})
-	var got config.Effective
-	if err := json.Unmarshal(wire, &got); err != nil || got.Content != strings.Repeat("gray", 300000) || frames < 2 {
-		t.Fatalf("incorrect assembled payload: %d bytes, %d frames, error %v", len(wire), frames, err)
+func decodeEnvelope(t *testing.T, data []byte, status string) *config.Effective {
+	t.Helper()
+	var got struct {
+		Status   string            `json:"status"`
+		Snapshot *config.Effective `json:"snapshot"`
 	}
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("invalid JSON envelope (%d bytes): %v", len(data), err)
+	}
+	if got.Status != status || (got.Snapshot != nil) != (status == "ok") {
+		t.Fatalf("got status %q, snapshot present=%t; want status %q", got.Status, got.Snapshot != nil, status)
+	}
+	return got.Snapshot
 }
 
-// Run against deploy/nats-client.conf.example with an actual broker. This
+// Run against deploy/nats-acl.conf.example with an actual broker. This
 // distinguishes encryption from mutual authentication and verifies isolation.
 func TestRealMTLSBroker(t *testing.T) {
 	address, dir := os.Getenv("CONFHUB_TEST_CLIENT_NATS_URL"), os.Getenv("CONFHUB_TEST_CLIENT_NATS_CERTS")
 	if address == "" || dir == "" {
 		t.Skip("set CONFHUB_TEST_CLIENT_NATS_URL and CONFHUB_TEST_CLIENT_NATS_CERTS")
 	}
-	options := Options{URL: address, Subject: DefaultSubject, CAFile: filepath.Join(dir, "ca.crt"), CertFile: filepath.Join(dir, "confhub.crt"), KeyFile: filepath.Join(dir, "confhub.key")}
+	options := Options{URL: address, Subject: DefaultSubject, CAFile: filepath.Join(dir, "ca.crt"), CertFile: filepath.Join(dir, "confhub.crt"), KeyFile: filepath.Join(dir, "confhub.key"), Accounts: fixtureAccounts}
 	svc, err := New(options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	resolve := func(ctx context.Context, key config.Key, tags map[string]string, userID string) (config.Effective, error) {
+		if key.Name == "concurrent" {
+			select {
+			case arrived <- tags["env"]:
+			case <-ctx.Done():
+				return config.Effective{}, ctx.Err()
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return config.Effective{}, ctx.Err()
+			}
+		}
+		value := config.Effective{Key: key, Sequence: 42, Revision: 2, Format: "text", Content: userID + ":" + tags["env"]}
+		switch key.Name {
+		case "missing":
+			value.Deleted, value.Content = true, ""
+		case "large":
+			value.Content = strings.Repeat(tags["env"], 150000)
+		case "oversize":
+			value.Content = strings.Repeat("\n", 400000)
+		}
+		return value, nil
+	}
 	stop := make(chan struct{})
-	go func() { defer close(stop); svc.Run(ctx, fixtureResolve) }()
+	go func() { defer close(stop); svc.Run(ctx, resolve) }()
 	defer func() { cancel(); <-stop }()
 	for !svc.Ready() && ctx.Err() == nil {
 		time.Sleep(10 * time.Millisecond)
@@ -137,7 +230,7 @@ func TestRealMTLSBroker(t *testing.T) {
 		t.Fatal(err)
 	}
 	check, finish := context.WithTimeout(ctx, time.Second)
-	err = unauthorized.serve(check, fixtureResolve)
+	err = unauthorized.serve(check, resolve)
 	finish()
 	if !errors.Is(err, nats.ErrPermissionViolation) || unauthorized.Ready() {
 		t.Fatalf("expected responder subscription to be denied, got %v", err)
@@ -151,86 +244,134 @@ func TestRealMTLSBroker(t *testing.T) {
 			t.Fatalf("unexpected successful connection with cert %q, trust=%v", tc.role, tc.trusted)
 		}
 	}
-	conn, err := nats.Connect(address, nats.NoReconnect(), nats.Secure(secure("example_app", true)), nats.PermissionErrOnSubscribe(true))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if sub, err := conn.SubscribeSync("_INBOX.another_app.*"); err == nil {
-		if _, err = sub.NextMsg(250 * time.Millisecond); err == nats.ErrTimeout || err == nil {
-			t.Fatal("expected cross-app subscription to be denied")
-		}
-	}
-	victim, err := nats.Connect(address, nats.NoReconnect(), nats.Secure(secure("another_app", true)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer victim.Close()
-	victimReply := "_INBOX.another_app." + strings.TrimPrefix(nats.NewInbox(), "_INBOX.")
-	victimSub, err := victim.SubscribeSync(victimReply)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := victim.FlushTimeout(time.Second); err != nil {
-		t.Fatal(err)
-	}
-	// The app can publish a request with a foreign reply field, but the
-	// responder must not deliver anything to that foreign inbox.
-	if err := conn.PublishRequest(DefaultSubject+".example_app", victimReply, []byte(exampleRequest)); err != nil {
-		t.Fatal(err)
-	}
-	// Forging the request subject as well must fail at the broker ACL.
-	if err := conn.PublishRequest(DefaultSubject+".another_app", victimReply, []byte(exampleRequest)); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.FlushTimeout(time.Second); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := victimSub.NextMsg(300 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
-		t.Fatalf("expected no reply to the foreign inbox, got %v", err)
-	}
-	if err := victim.PublishRequest(DefaultSubject+".another_app", victimReply, []byte(exampleRequest)); err != nil {
-		t.Fatal(err)
-	}
-	if msg, err := victimSub.NextMsg(time.Second); err != nil || len(msg.Data) <= frameHeader || msg.Data[0] != 'C' {
-		t.Fatalf("legitimate request after inbox mismatch failed: %v", err)
-	}
-
-	request := func(key string) config.Effective {
+	connect := func(app, prefix string, opts ...nats.Option) *nats.Conn {
 		t.Helper()
-		inbox := "_INBOX.example_app." + strings.TrimPrefix(nats.NewInbox(), "_INBOX.")
-		sub, err := conn.SubscribeSync(inbox)
+		conn, err := nats.Connect(address, append([]nats.Option{nats.NoReconnect(), nats.Secure(secure(app, true)),
+			nats.PermissionErrOnSubscribe(true), nats.CustomInboxPrefix(prefix)}, opts...)...)
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(conn.Close)
+		return conn
+	}
+	denials := make(chan error, 4)
+	conn := connect("example_app", exampleInbox, nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) { denials <- err }))
+	peer := connect("example_app", exampleInbox)
+	victim := connect("another_app", anotherInbox)
+	subscribe := func(client *nats.Conn, reply string) *nats.Subscription {
+		t.Helper()
+		sub, err := client.SubscribeSync(reply)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sub.Unsubscribe() })
+		if err := client.FlushTimeout(time.Second); err != nil {
+			t.Fatal(err)
+		}
+		return sub
+	}
+	victimReply := anotherInbox + ".connection.request"
+	if sub, err := conn.SubscribeSync(victimReply); err != nil {
+		if !errors.Is(err, nats.ErrPermissionViolation) {
+			t.Fatalf("unexpected cross-app subscription error: %v", err)
+		}
+	} else {
 		defer sub.Unsubscribe()
-		if err = conn.PublishRequest(DefaultSubject+".example_app", inbox, []byte(strings.Replace(exampleRequest, `"svc"`, `"`+key+`"`, 1))); err != nil {
+		if _, err := sub.NextMsg(time.Second); !errors.Is(err, nats.ErrPermissionViolation) {
+			t.Fatalf("expected cross-app subscription to be denied, got %v", err)
+		}
+	}
+	victimSub := subscribe(victim, victimReply)
+	// NATS accepts '+', but it is invalid in a ConfHub inbox token.
+	malformedReply := exampleInbox + ".connection.req+uest"
+	malformedSub := subscribe(conn, malformedReply)
+	for _, request := range []struct{ subject, reply string }{
+		{exampleSubject, victimReply}, // The broker accepts the request, not the foreign response.
+		{exampleSubject, malformedReply},
+	} {
+		if err := conn.PublishRequest(request.subject, request.reply, []byte(exampleRequest)); err != nil {
 			t.Fatal(err)
 		}
-		var raw []byte
-		for {
-			m, err := sub.NextMsgWithContext(ctx)
-			if err != nil || len(m.Data) <= frameHeader || int(binary.BigEndian.Uint32(m.Data[1:frameHeader])) != len(raw) {
-				t.Fatalf("invalid response frame: %v", err)
-			}
-			raw = append(raw, m.Data[frameHeader:]...)
-			if m.Data[0] == 'F' {
-				break
-			}
-			if m.Data[0] != 'C' {
-				t.Fatal("invalid continuation frame")
-			}
+	}
+	for _, sub := range []*nats.Subscription{victimSub, malformedSub} {
+		if _, err := sub.NextMsg(250 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+			t.Fatalf("expected no reply to %q, got %v", sub.Subject, err)
 		}
-		var output config.Effective
-		if err := json.Unmarshal(raw, &output); err != nil {
+	}
+	if err := conn.PublishRequest(anotherSubject, victimReply, []byte(exampleRequest)); err != nil {
+		t.Fatal(err)
+	}
+	// The broker reports publish permission violations asynchronously.
+	aclTimer := time.NewTimer(time.Second)
+	defer aclTimer.Stop()
+acl:
+	for {
+		select {
+		case err := <-denials:
+			if errors.Is(err, nats.ErrPermissionViolation) && strings.Contains(err.Error(), anotherSubject) {
+				break acl
+			}
+		case <-aclTimer.C:
+			t.Fatal("broker did not report the cross-app publish denial")
+		}
+	}
+
+	request := func(client *nats.Conn, subject, body, status string) *config.Effective {
+		t.Helper()
+		msg, err := client.RequestWithContext(ctx, subject, []byte(body))
+		if err != nil {
 			t.Fatal(err)
 		}
-		return output
+		return decodeEnvelope(t, msg.Data, status)
 	}
-	if got := request("svc"); got.Deleted || got.Content != strings.Repeat("gray", 300000) {
-		t.Fatal("large tagged snapshot did not survive NATS framing")
+	if got := request(victim, anotherSubject, exampleRequest, "ok"); got.Content != anotherUser+":gray" {
+		t.Fatalf("wrong account for another_app: %+v", got)
 	}
-	if got := request("missing"); !got.Deleted || got.Sequence != 42 {
-		t.Fatal("NATS read did not preserve the tombstone")
+	if got := request(conn, exampleSubject, strings.Replace(exampleRequest, `"svc"`, `"missing"`, 1), "ok"); !got.Deleted || got.Sequence != 42 {
+		t.Fatalf("NATS read did not preserve the tombstone: %+v", got)
+	}
+	request(conn, exampleSubject, strings.TrimSuffix(exampleRequest, "}")+`,"password":"secret"}`, "bad_request")
+	if got := request(conn, exampleSubject, strings.Replace(exampleRequest, `"svc"`, `"large"`, 1), "ok"); got.Content != strings.Repeat("gray", 150000) {
+		t.Fatal("large tagged snapshot did not arrive in one native reply")
+	}
+	request(conn, exampleSubject, strings.Replace(exampleRequest, `"svc"`, `"oversize"`, 1), "too_large")
+
+	type result struct {
+		msg *nats.Msg
+		err error
+	}
+	results := make([]chan result, 2)
+	for i, client := range []*nats.Conn{conn, peer} {
+		results[i] = make(chan result, 1)
+		body := strings.Replace(exampleRequest, `"svc"`, `"concurrent"`, 1)
+		if i == 1 {
+			body = strings.Replace(body, `"gray"`, `"green"`, 1)
+		}
+		go func() {
+			msg, err := client.RequestWithContext(ctx, exampleSubject, []byte(body))
+			results[i] <- result{msg, err}
+		}()
+	}
+	seen := make(map[string]bool)
+	for range results {
+		select {
+		case tag := <-arrived:
+			seen[tag] = true
+		case <-ctx.Done():
+			t.Fatal("same-cert requests did not both reach the resolver")
+		}
+	}
+	if !seen["gray"] || !seen["green"] {
+		t.Fatalf("unexpected concurrent request tags: %v", seen)
+	}
+	close(release)
+	for i, tag := range []string{"gray", "green"} {
+		got := <-results[i]
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if snap := decodeEnvelope(t, got.msg.Data, "ok"); snap.Content != exampleUser+":"+tag {
+			t.Fatalf("agent %d got the wrong response: %+v", i, snap)
+		}
 	}
 }

@@ -1,5 +1,7 @@
-# Example for a dedicated business-config broker. Mount its certs read-only.
+# Dedicated ConfHub business-config broker; do not reuse a broad or replication account.
+# Mount certs read-only. Use a separate responder cert and one identity per trust group.
 port: 4222
+max_payload: 1048576
 tls {
   cert_file: "/etc/nats/tls/server.crt"
   key_file: "/etc/nats/tls/server.key"
@@ -11,16 +13,18 @@ authorization {
   users: [
     # These users must match the email SAN in the corresponding client cert.
     {user: "confhub@config.example", permissions: {
+      # Match the responder's wildcard queue subscription.
       subscribe: ["confhub.client.v1.get.*"]
-      publish: ["_INBOX.example_app.*", "_INBOX.another_app.*"]
+      # Native clients may append one (old request style) or two literal tokens.
+      publish: ["_INBOX.confhub.example_app.>", "_INBOX.confhub.another_app.>"]
     }},
     {user: "example-app@config.example", permissions: {
       publish: ["confhub.client.v1.get.example_app"]
-      subscribe: ["_INBOX.example_app.*"]
+      subscribe: ["_INBOX.confhub.example_app.>"]
     }},
     {user: "another-app@config.example", permissions: {
       publish: ["confhub.client.v1.get.another_app"]
-      subscribe: ["_INBOX.another_app.*"]
+      subscribe: ["_INBOX.confhub.another_app.>"]
     }}
   ]
 }

@@ -1,8 +1,6 @@
 # 控制台 HTTPS 与业务客户端 NATS mTLS
 
-客户端账号认证与传输方式解耦：`CONFHUB_CLIENT_AUTH` 同时控制 HTTP/WebSocket 和 NATS 请求，NATS 请求携带账号密码，由 ConfHub 按当前用户授权检查，不依赖 Broker subject ACL。HTTP/WebSocket 的账号认证见 [users-permissions.md](users-permissions.md#客户端认证)。
-
-控制台 HTTPS、业务客户端传输和 Cloud/Edge 复制是独立设置。业务 HTTP/WebSocket 由 `CONFHUB_CLIENT_HTTP` 控制，NATS 由 `CONFHUB_CLIENT_NATS` 控制；两者可以同时开启，也可以只开一个。**HTTPS/mTLS 只保护传输，不替代账号认证；匿名读取是否允许由 `CONFHUB_CLIENT_AUTH` 控制。**
+控制台 HTTPS、业务客户端传输和 Cloud/Edge 复制独立配置。业务 HTTP/WebSocket 由 `CONFHUB_CLIENT_HTTP` 控制，业务 NATS 由 `CONFHUB_CLIENT_NATS` 控制；两者可以同时开启，也可以只开一个。`CONFHUB_CLIENT_AUTH` 只控制 [HTTP/WebSocket 账号认证](users-permissions.md#客户端认证)；NATS 始终要求 Broker mTLS 身份和 ConfHub 读取授权，不接受 ConfHub 凭据。
 
 ## 控制台 HTTPS
 
@@ -28,30 +26,31 @@ HTTPS overlay 为实例挂载同一个仅服务容器可访问的证书卷，并
 | 环境变量 | 用途 |
 | --- | --- |
 | `CONFHUB_CLIENT_HTTP` | 默认 `true`；设为 `false` 后，`/api/client/config` 和 `/api/client/watch` 都返回 404；管理 API 和复制不受影响。 |
-| `CONFHUB_CLIENT_NATS` | 默认 `false`；设为 `true` 启动业务读取 responder。账号认证由 `CONFHUB_CLIENT_AUTH` 单独控制。 |
+| `CONFHUB_CLIENT_NATS` | 默认 `false`；设为 `true` 启动业务读取 responder。 |
+| `CONFHUB_CLIENT_NATS_ACCOUNTS` | 启用 NATS 时必填，格式为 `billing:<user UUID>,other:<user UUID>`：App 与稳定的 ConfHub 用户 UUID 用冒号分隔，多个映射用逗号分隔，不填用户名。按节点及其本地数据库配置；Edge 必须预置对应用户。 |
 | `CONFHUB_CLIENT_NATS_URL` | 一个或多个逗号分隔的 `tls://` Broker 地址。 |
-| `CONFHUB_CLIENT_NATS_SUBJECT` | 请求 subject 前缀，默认 `confhub.client.v1.get`。SDK 会追加应用标识，例如 `confhub.client.v1.get.example_app`。不同环境或独立边缘用不同前缀或不同 Broker/NATS 账号。 |
+| `CONFHUB_CLIENT_NATS_SUBJECT` | 请求 subject 前缀，默认 `confhub.client.v1.get`。SDK 会追加应用标识，例如 `confhub.client.v1.get.example_app`。隔离不同环境或站点应使用独立 Broker/NATS account；改请求前缀不会改变回复 inbox 的作用域。 |
 | `CONFHUB_CLIENT_NATS_CA_FILE` | 用于验证 Broker 证书和主机名的 PEM CA。 |
 | `CONFHUB_CLIENT_NATS_CERT_FILE` / `CONFHUB_CLIENT_NATS_KEY_FILE` | ConfHub responder 用来建立 mTLS 的客户端证书和私钥。不要使用 HTTPS 控制台或应用自己的私钥。 |
 
-客户端连接 NATS 时仍应使用 mTLS；Broker 可用 `verify: true` 要求并校验证书，但不需要把证书映射成 NATS 用户，也不需要配置 subject ACL。ConfHub 在每次请求中读取 `username`/`password` 并按当前用户 `config.read` 授权；未认证返回 `A`，无权限返回 `D`，其他不可用返回 `E`。如果同时启用 HTTP 和 NATS，两者使用同一认证模式。
+CLI 对应 `--client-http=false`、`--client-nats=true`、`--client-nats-url`、`--client-nats-accounts` 等。仅开启 NATS 时，业务 responder 没有连接 Broker 或数据未就绪，`/health/ready` 返回 503，不回退到 HTTP。
 
-CLI 对应 `--client-http=false`、`--client-nats=true`、`--client-nats-url` 等。仅开启 NATS 时，业务 responder 没有连接 Broker 或数据未就绪，`/health/ready` 返回 503，不回退到 HTTP。
+使用 [`deploy/nats-acl.conf.example`](../deploy/nats-acl.conf.example) 配置专用业务 Broker，或使用隔离的专用 NATS 账号并施加等价的严格 ACL。不要复用已有宽权限账号、导入/导出这些业务 subject，或与 Cloud/Edge 复制通道混用。Broker 必须通过 `verify_and_map: true` 校验并映射客户端证书；示例用户对应证书的 email SAN，Broker 证书的 SAN 必须覆盖客户端拨号用的 DNS/IP。
 
-**Broker 的 transport 安全与业务授权分离**：示例 [`deploy/nats-client.conf.example`](../deploy/nats-client.conf.example) 使用 `verify: true` 要求客户端证书，但没有 `authorization`/subject ACL。任何由该 CA 签发的证书都可以发布或订阅任意 subject，因此 Broker 应只暴露在可信网络；需要 defense-in-depth 时可参考 [`deploy/nats-acl.conf.example`](../deploy/nats-acl.conf.example) 配置额外 ACL，但它不再决定 ConfHub 用户能读取哪些配置。Broker 证书需要包含客户端拨号用的 DNS/IP（SAN）。
+一个 App 代表一个配置互信组。同组多个 agent 可以共用一个 App 和一套证书/私钥；同组副本能够订阅同组回复，不能互相隔离。不同组必须用不同 App 和独立证书/私钥；responder 也使用独立证书，不能分发给 agent。应用只可发布自己的 `confhub.client.v1.get.<app>`，只可订阅自己的 `_INBOX.confhub.<app>.>`；responder 通过 `confhub.client.v1.get.*` 队列订阅接收请求，只能向已配置应用的 inbox 发布回复。用作用域内的 `.>`，因为原生 NATS 客户端会在 inbox 前缀后追加一或两个字面 token，`.*` 只能匹配一级。自定义请求前缀时同步更新 SDK、ConfHub 和 ACL。
 
-NATS 请求中的用户名密码会经过 mTLS 加密，但不要在不信任的网络上使用明文或不受控的 Broker。ConfHub 仅在请求 subject 和回复 inbox 的应用标识一致时回复；这可以防止正常客户端误收其他应用的回复，但不再作为跨应用数据隔离边界。需要应用间隔离时，应使用独立 ConfHub 部署/数据库，或在 Broker 上额外配置 ACL。
+每次读取由 ConfHub 将请求 App 映射到本地用户 UUID，并检查用户状态及目标 namespace/group 的 `config.read`；没有有效身份返回 `unauthorized`，无读取权限返回 `forbidden`。每组建议创建专用只读账号，映射使用管理端用户接口返回的 `id`。NATS 不传 ConfHub 用户名、密码或令牌，`CONFHUB_CLIENT_AUTH=optional/off` 不放行匿名 NATS 读取。已经交付的配置和离线缓存不会因撤销授权而擦除。
 
-如已运行 Broker，在 `.env` 设置 `CONFHUB_CLIENT_NATS_URL=tls://nats.example.internal:4222`，在 `./data/nats-confhub/` 放入 responder 的 `ca.crt`、`client.crt` 和 `client.key`（容器 UID 10001 可读私钥，不对其他用户放开），再启动：
+在 `.env` 设置 `CONFHUB_CLIENT_NATS_URL=tls://nats.example.internal:4222` 和 `CONFHUB_CLIENT_NATS_ACCOUNTS`，在 `./data/nats-confhub/` 放入 responder 的 `ca.crt`、`client.crt` 和 `client.key`（容器 UID 10001 可读私钥，不对其他用户放开），再启动：
 
 ```sh
 docker compose -f compose.yaml -f compose.https.yaml -f compose.nats.yaml up -d --build
 ```
 
-NATS overlay 默认关闭 HTTP 客户端通道；只有明确设置 `CONFHUB_CLIENT_HTTP=true` 才会同时提供 HTTP。该 overlay 不启动 Broker，Broker 地址需从 ConfHub 容器可达。客户端的账号密码通过 SDK 的 `Username/Password` 传入，同时仍需配置 Broker 的 CA、客户端证书和私钥，见 [Go/Python SDK](sdk.md#nats-mtls)。
+NATS overlay 默认关闭 HTTP 客户端通道；只有明确设置 `CONFHUB_CLIENT_HTTP=true` 才会同时提供 HTTP。该 overlay 不启动 Broker，Broker 地址需从 ConfHub 容器可达。SDK 需配置 App、Broker CA、应用证书和私钥，见 [Go/Python SDK](sdk.md#nats-mtls)。
 
-**权限边界：** `CONFHUB_CLIENT_AUTH=required` 时，NATS 请求没有账号或密码错误返回 `A`，账号没有目标 namespace/group 的 `config.read` 返回 `D`。`optional` 允许匿名请求，但一旦携带账号就必须通过校验；`off` 不校验也不过滤。撤销账号、修改密码或授权后，NATS 请求会在账号快照缓存周期内生效；已发给客户端的配置及其磁盘缓存不会因撤销而擦除。
+这是 NATS v1 的不兼容原地升级：切换前同时更新服务端、SDK、证书映射与 ACL，不要混跑旧版分帧客户端和新版单消息 responder。Broker 必须能承载完整的 768 KiB 编码回复（示例上限为 1 MiB）；协议请求上限为 256 KiB，不支持分片。
 
 ## 验证
 
-`tests/client-nats-mtls.sh` 使用 Docker、OpenSSL 和 Go，启动真实 NATS Broker，验证 mTLS、分帧大快照、删除标记和跨应用 reply inbox 防伪造。Broker ACL 是可选 defense-in-depth，不再作为 ConfHub 用户授权来源。
+`tests/client-nats-mtls.sh` 是使用 Docker、OpenSSL 和 Go 的业务 NATS 验证入口，使用严格 ACL 示例启动临时 Broker。验证应覆盖证书映射、跨组发布/订阅拒绝、ConfHub 用户授权、单消息大小上限及删除标记。Cloud/Edge 复制另行验证。

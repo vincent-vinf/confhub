@@ -22,8 +22,8 @@ type Options struct {
 	Tags      map[string]string
 	Timeout   time.Duration
 	// Account is accepted as an alias for Username. When both are set, they
-	// must be identical. Credentials authenticate public configuration reads
-	// with the same account and grants as the management console.
+	// must be identical. These HTTP credentials use the same account and
+	// grants as the management console and cannot be used with NATS.
 	Account  string
 	Username string
 	Password string
@@ -67,6 +67,9 @@ func New(options Options) (*Client, error) {
 	}
 	if options.Timeout == 0 {
 		options.Timeout = 2 * time.Second
+	}
+	if options.NATS != nil && (options.Account != "" || options.Username != "" || options.Password != "") {
+		return nil, fmt.Errorf("confhub: account credentials cannot be combined with NATS")
 	}
 	username := options.Username
 	if username == "" {
@@ -125,9 +128,6 @@ func New(options Options) (*Client, error) {
 			return nil, err
 		}
 		client.nats = transport
-		if client.credentials != nil {
-			transport.username, transport.password = client.credentials.username, client.credentials.password
-		}
 	} else {
 		transport := http.DefaultTransport
 		if standard, ok := transport.(*http.Transport); ok {
@@ -194,7 +194,12 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 		snapshot, err = c.nats.get(requestCtx, key, c.tags)
 		finish()
 		if err != nil {
-			if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden) {
+			// A cancelled call is not an availability failure and must not read cache.
+			if ctx.Err() != nil {
+				return Snapshot{}, ctx.Err()
+			}
+			// Only availability failures permit reading cached configuration.
+			if !errors.Is(err, ErrUnavailable) {
 				return Snapshot{}, err
 			}
 			return c.cached(key)
@@ -284,8 +289,8 @@ func (c *Client) getHTTP(operation context.Context, key Key) (Snapshot, bool, er
 	return Snapshot{}, false, ErrUnauthorized
 }
 
-// Errors reports the latest asynchronous persistence or callback error. It is
-// bounded and never blocks network receive. The channel isn't closed by Close.
+// Errors reports asynchronous errors from watches, persistence, or callbacks.
+// The channel is bounded, never blocks network receive, and stays open after Close.
 func (c *Client) Errors() <-chan error { return c.errors }
 
 func (c *Client) report(err error) {

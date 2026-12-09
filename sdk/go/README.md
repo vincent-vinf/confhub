@@ -18,7 +18,7 @@ client, err := confhub.New(confhub.Options{
 })
 ```
 
-凭证同时适用于 HTTP/WebSocket 和 NATS。NATS 仍使用 Broker mTLS 保护传输，但用户授权由服务端按账号检查；NATS 请求会携带账号密码。明文 HTTP 会暴露密码和令牌；生产环境应使用 HTTPS。
+这些凭据只适用于 HTTP/WebSocket；NATS 不传 ConfHub 凭据。明文 HTTP 会暴露密码和令牌；生产环境应使用 HTTPS。
 
 ## 可选 NATS 传输
 
@@ -29,10 +29,10 @@ client, err := confhub.New(confhub.Options{
 client, err := confhub.New(confhub.Options{
     Addresses: []string{"tls://broker.example.com:4222"},
     NATS: &confhub.NATSOptions{
-        CAFile:      "/etc/confhub/ca.pem",
-        CertFile:    "/etc/confhub/client.pem",
-        KeyFile:     "/etc/confhub/client-key.pem",
-        InboxPrefix: "_INBOX.billing",
+        CAFile:       "/etc/confhub/ca.pem",
+        CertFile:     "/etc/confhub/client.pem",
+        KeyFile:      "/etc/confhub/client-key.pem",
+        App:          "billing",
         PollInterval: 2 * time.Second,
     },
 })
@@ -40,7 +40,9 @@ client, err := confhub.New(confhub.Options{
 
 三份 PEM 文件均为必填；SDK 使用提供的私有 CA 验证 broker 的证书和主机名，要求 TLS 1.2 或以上，不使用系统根证书或关闭验证。连接失败时后台重连，只拨号到显式配置的 broker。请按常规调用 `Close(ctx)` 结束连接和订阅。
 
-例如应用 `billing` 的 broker ACL 只应允许发布 `confhub.client.v1.get.billing`，并订阅自己的 `_INBOX.billing.*`。SDK 将应用标识追加到 `NATSOptions.Subject` 所配置的前缀；前缀须与服务端一致。自定义前缀最长 128 字节，由 `.` 分隔的字母、数字、`_` 或 `-` token 组成，不能以 `_INBOX.` 开头。`InboxPrefix` 必填，格式为 `_INBOX.<token>`，其中 token 只能包含字母、数字、`_` 和 `-`；不同应用应使用不同 token。每次读取使用 `_INBOX.<token>.<唯一 token>` 回复，完整 subject 最长 192 字节。SDK 与服务端须使用相同的分帧协议：`C` 和 `F` 后是 4 字节大端偏移量，再跟 JSON 字节，每帧最多 32 KiB。偏移量不连续时拒绝该回复。
+必填的 `App` 取代 `InboxPrefix`，表示配置互信组。SDK 从 `billing` 派生 `confhub.client.v1.get.billing` 和 `_INBOX.confhub.billing`；Broker 必须通过 `verify_and_map` 限制应用只发布自己的请求并订阅 `_INBOX.confhub.billing.>`（原生客户端可追加一级或两级后缀）。同组副本可以共用证书和 App 且彼此互信；不同组必须用独立证书与私钥。可选 `NATSOptions.Subject` 仍是请求前缀；须与服务端和 Broker ACL 一致。
+
+NATS v1 不兼容旧版分帧协议，请同时升级 SDK 与服务端。单次请求最多 256 KiB，只接收一条最多 768 KiB 的编码 JSON 回复：`{"status":"ok","snapshot":{...}}`，删除仍使用现有 tombstone。其他状态为 `unauthorized`（`ErrUnauthorized`）、`forbidden`（`ErrForbidden`）、`too_large`（`ErrTooLarge`）、`bad_request`（`ErrBadRequest`）或 `unavailable`（`ErrUnavailable`）。
 
 NATS 模式下，`Subscribe` 首先通过 `Get` 读取快照，然后为每个已订阅键轮询当前快照（默认 2 秒，最短 100 毫秒）。它不是推送，因而可能跳过两次轮询之间发生的中间版本，包括短暂删除。只通知观察到的变化，并按常规处理删除和回调去重。broker 无响应时仍可读取已有的内存或磁盘缓存。
 

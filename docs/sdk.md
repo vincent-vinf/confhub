@@ -81,7 +81,7 @@ _ = err
 
 客户端令牌只证明密码已通过校验；每次 HTTP 读取和 WebSocket 订阅仍按账号当前授权检查。禁用账号或修改授权通常会在数秒内生效，WebSocket 会因账号 revision 变化而断开并由 SDK 重建订阅。令牌到期也会触发重连和重新登录。使用明文 HTTP 时密码和令牌没有传输保护。
 
-Go SDK 的 `Options.Account/Username/Password` 同时适用于 HTTP/WebSocket 和 NATS。使用 NATS 时，SDK 在每次请求中携带账号密码，服务端按当前用户授权检查；Broker 仍负责 mTLS 传输安全，但不需要 subject ACL。
+Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket。NATS 不发送 ConfHub 凭据，使用 Broker mTLS 证书与严格 subject ACL，并由服务端将 App 映射到本地用户授权。
 
 此接口合并初始读取与订阅注册，不需要先调用 `Get`；多地址故障切换仍可能产生多个 HTTP 请求。返回注册时的初始快照，后续通知可能在方法返回前开始执行。若应用需要依赖返回的初始内容处理通知，应在回调中等待初始内容完成初始化。替换失败保留原订阅；成功替换会取消原回调的 context，已经进入的原回调可能继续完成。传入 context 管理整个订阅生命周期，不应使用仅供一次读取的短超时 context。
 
@@ -160,16 +160,14 @@ Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓
 
 ## NATS mTLS
 
-服务端和 Broker 配置见 [部署指南](client-transport-security.md)。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、应用客户端证书与私钥，以及 Broker 分配的专用 inbox 前缀（此处为 `_INBOX.example_app`，对应发布权限 `confhub.client.v1.get.example_app`）。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。
+服务端和 Broker 配置见 [部署指南](client-transport-security.md)。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、应用客户端证书与私钥，以及配置互信组 `App` / `app`（取代 `InboxPrefix` / `inbox_prefix`）。此处的 `example_app` 派生请求 subject `confhub.client.v1.get.example_app` 和 inbox 前缀 `_INBOX.confhub.example_app`；订阅 ACL 为 `_INBOX.confhub.example_app.>`，以支持原生客户端可能追加的一级或两级后缀。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。
 
 ```go
 client, err := confhub.New(confhub.Options{
     Addresses: []string{"tls://nats.example.internal:4222"},
-    Username:  "billing",
-    Password:  os.Getenv("CONFHUB_PASSWORD"),
     NATS: &confhub.NATSOptions{
         CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
-        InboxPrefix: "_INBOX.example_app",
+        App: "example_app",
     },
 })
 ```
@@ -179,23 +177,21 @@ python -m pip install './sdk/python[nats]'
 ```
 
 ```python
-import os
-
 from confhub import Client, NATSOptions
 
 with Client(
     ["tls://nats.example.internal:4222"],
-    username="billing",
-    password=os.environ["CONFHUB_PASSWORD"],
     nats=NATSOptions(
         ca_file="/run/certs/ca.crt", cert_file="/run/certs/app.crt",
-        key_file="/run/certs/app.key", inbox_prefix="_INBOX.example_app",
+        key_file="/run/certs/app.key", app="example_app",
     ),
 ) as client:
     ...
 ```
 
 `AsyncClient` 使用同样的 `nats=` 参数。`Get`/`get()` 直接请求 NATS；`Subscribe`/`subscribe()` 按周期通过 NATS 重新读取已订阅的键并通知变化（默认 2 秒，可通过 `PollInterval` / `poll_interval` 调整），不使用 WebSocket，也不保证捕获每个中间版本。NATS 订阅不会作为 WebSocket 连接出现在管理控制台的在线客户端列表。
+
+可选 `Subject` / `subject` 仍配置请求前缀，须与服务端、ACL 一致。NATS v1 与旧版分帧协议不兼容。请求最多 256 KiB，回复为一条最多 768 KiB 的编码 JSON；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。明确的认证或授权拒绝、超限和无效请求不会回退到缓存；Broker 不可达时仍按原离线缓存策略处理。
 
 ## 共同语义
 

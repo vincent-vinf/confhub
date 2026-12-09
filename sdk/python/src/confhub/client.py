@@ -19,11 +19,13 @@ from .cache import DiskCache
 from .nats import NATSOptions, NATSTransport, validate_addresses
 from .types import (
     MAX_WIRE_BYTES,
+    BadRequest,
     Closed,
     Forbidden,
     Key,
     NotFound,
     Snapshot,
+    TooLarge,
     Unauthorized,
     Unavailable,
 )
@@ -67,6 +69,8 @@ class AsyncClient:
     ) -> None:
         if isinstance(addresses, str) or not addresses or timeout <= 0:
             raise ValueError("server addresses and a positive timeout are required")
+        if nats is not None and (account or username or password):
+            raise ValueError("ConfHub credentials are not supported with NATS; use mTLS")
         name = username or account
         if account and username and account != username:
             raise ValueError("account and username must match")
@@ -98,9 +102,7 @@ class AsyncClient:
             raise ValueError("invalid routing tags")
         self._addresses = tuple(address.rstrip("/") for address in addresses)
         credentials = (name, password) if name else None
-        self._nats = (
-            NATSTransport(self._addresses, nats, timeout, credentials) if nats is not None else None
-        )
+        self._nats = NATSTransport(self._addresses, nats, timeout) if nats is not None else None
         self._tags = json.dumps(context, sort_keys=True, ensure_ascii=False)
         self._timeout = timeout
         self._session: aiohttp.ClientSession | None = None
@@ -116,10 +118,12 @@ class AsyncClient:
                     options.subject,
                     options.inbox_prefix,
                     self._nats.cert_fingerprint,
-                    name,
                 ]
             )
             cache_scope = (*cache_scope, identity)
+        elif name:
+            # HTTP cache entries stay separated by the account they were read for.
+            cache_scope = (*cache_scope, "http", name)
         self._disk = DiskCache(cache_dir, cache_scope, self._tags)
         self._lock = asyncio.Lock()
         self.errors: asyncio.Queue[Exception] = asyncio.Queue(maxsize=1)
@@ -435,7 +439,7 @@ class AsyncClient:
                     value = error.snapshot
                 except Unavailable:
                     continue
-                except (Unauthorized, Forbidden) as error:
+                except (Unauthorized, Forbidden, TooLarge, BadRequest) as error:
                     self._report(error)
                     continue
                 except Closed:

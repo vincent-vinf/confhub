@@ -3,13 +3,14 @@
 package clientnats
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/url"
@@ -21,25 +22,27 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/vincent-vinf/confhub/internal/config"
 )
 
 const (
 	DefaultSubject = "confhub.client.v1.get"
-	maxPayload     = 8 << 20
+	maxPayload     = 768 << 10 // encoded reply, including the JSON envelope
 	maxRequest     = 256 << 10 // permits a full set of JSON-escaped tags
-	maxFrame       = 32 << 10
-	frameHeader    = 1 + 4 // marker and big-endian byte offset
+	inboxBase      = "_INBOX.confhub."
 	parallelReads  = 8
 )
 
 var (
 	requestSubject = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$`)
-	replySubject   = regexp.MustCompile(`^_INBOX\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
-	// ErrUnauthorized and ErrForbidden let the responder distinguish missing or
-	// rejected credentials from an unavailable service. HTTP uses its own
-	// status codes; NATS encodes these as short reply markers.
+	appToken       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	// Native Go/Python requests append two literal tokens. The Go old request
+	// style appends one; both are valid reply shapes under the app inbox.
+	replySuffix = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?$`)
+	// ErrUnauthorized and ErrForbidden distinguish an unavailable identity or
+	// a denied grant from temporary storage/transport failures.
 	ErrUnauthorized = errors.New("client authentication required")
 	ErrForbidden    = errors.New("configuration access denied")
 )
@@ -47,17 +50,48 @@ var (
 type Options struct {
 	URL, Subject              string
 	CAFile, CertFile, KeyFile string
+	// Accounts binds each broker-ACL-protected application token to a local
+	// ConfHub user ID, encoded as a comma-separated list of app:UUID entries.
+	Accounts string
 }
 
-// Resolve receives the request credentials when client authentication is
-// enabled. Empty credentials mean the request is anonymous; the resolver
-// decides whether the configured authentication mode allows that.
-type Resolve func(context.Context, config.Key, map[string]string, string, string) (config.Effective, error)
+// Resolve authorizes the configured user ID and returns its effective snapshot.
+// A caller cannot select this user ID in the request body.
+type Resolve func(context.Context, config.Key, map[string]string, string) (config.Effective, error)
 
 type Service struct {
 	servers, subject string
 	tls              *tls.Config
+	accounts         map[string]string
 	connection       atomic.Pointer[nats.Conn]
+}
+
+func parseAccounts(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, errors.New("business NATS requires client-nats-accounts (app:UUID[,app:UUID])")
+	}
+	accounts := make(map[string]string)
+	for _, entry := range strings.Split(raw, ",") {
+		app, user, _ := strings.Cut(strings.TrimSpace(entry), ":")
+		id, err := uuid.Parse(user)
+		if !appToken.MatchString(app) || err != nil || id == uuid.Nil || id.String() != user {
+			return nil, errors.New("invalid business NATS account binding; expected app:UUID")
+		}
+		if _, duplicate := accounts[app]; duplicate {
+			return nil, fmt.Errorf("duplicate business NATS account binding for %q", app)
+		}
+		accounts[app] = user
+	}
+	return accounts, nil
+}
+
+func replyApp(subject, prefix, reply string) (string, bool) {
+	app, ok := strings.CutPrefix(subject, prefix)
+	if !ok || !appToken.MatchString(app) || len(reply) > 192 {
+		return "", false
+	}
+	suffix, ok := strings.CutPrefix(reply, inboxBase+app+".")
+	return app, ok && replySuffix.MatchString(suffix)
 }
 
 func New(o Options) (*Service, error) {
@@ -82,6 +116,10 @@ func New(o Options) (*Service, error) {
 	if o.CAFile == "" || o.CertFile == "" || o.KeyFile == "" {
 		return nil, errors.New("business NATS requires a TLS CA, client certificate and client key")
 	}
+	accounts, err := parseAccounts(o.Accounts)
+	if err != nil {
+		return nil, err
+	}
 	pem, err := os.ReadFile(o.CAFile)
 	if err != nil {
 		return nil, fmt.Errorf("read business NATS CA: %w", err)
@@ -94,7 +132,7 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load business NATS client identity: %w", err)
 	}
-	return &Service{servers: strings.Join(servers, ","), subject: o.Subject, tls: &tls.Config{
+	return &Service{servers: strings.Join(servers, ","), subject: o.Subject, accounts: accounts, tls: &tls.Config{
 		MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{identity},
 	}}, nil
 }
@@ -162,10 +200,14 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 		if err != nil {
 			return err
 		}
-		app, ok := strings.CutPrefix(msg.Subject, requestPrefix)
-		if !ok || app == "" || strings.Contains(app, ".") || len(msg.Reply) > 192 ||
-			!replySubject.MatchString(msg.Reply) || !strings.HasPrefix(msg.Reply, "_INBOX."+app+".") {
+		app, ok := replyApp(msg.Subject, requestPrefix, msg.Reply)
+		if !ok {
 			continue // Never reply outside the app authorized to publish this request.
+		}
+		userID := s.accounts[app]
+		if userID == "" {
+			publishStatus(conn.Publish, msg.Reply, "unauthorized")
+			continue
 		}
 		select {
 		case slots <- struct{}{}:
@@ -173,56 +215,66 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 				defer func() { <-slots }()
 				request, cancel := context.WithTimeout(ctx, 2*time.Second)
 				defer cancel()
-				respond(request, msg, resolve, conn.MaxPayload(), conn.Publish)
+				respond(request, msg, userID, resolve, conn.MaxPayload(), conn.Publish)
 			})
 		default:
-			_ = conn.Publish(msg.Reply, []byte{'E'})
+			publishStatus(conn.Publish, msg.Reply, "unavailable")
 		}
 	}
 }
 
-func respond(ctx context.Context, msg *nats.Msg, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
+type response struct {
+	Status   string            `json:"status"`
+	Snapshot *config.Effective `json:"snapshot,omitempty"`
+}
+
+func publishStatus(publish func(string, []byte) error, reply, status string) {
+	// All callers supply constant status strings with no user-controlled data.
+	_ = publish(reply, []byte(`{"status":"`+status+`"}`))
+}
+
+func respond(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
 	var request struct {
-		Key      config.Key        `json:"key"`
-		Tags     map[string]string `json:"tags"`
-		Username string            `json:"username"`
-		Password string            `json:"password"`
+		Key  config.Key        `json:"key"`
+		Tags map[string]string `json:"tags"`
 	}
-	fail := func(marker byte) { _ = publish(msg.Reply, []byte{marker}) }
-	if len(msg.Data) > maxRequest || json.Unmarshal(msg.Data, &request) != nil {
-		fail('E')
+	fail := func(status string) { publishStatus(publish, msg.Reply, status) }
+	if len(msg.Data) > maxRequest {
+		fail("bad_request")
 		return
 	}
-	value, err := resolve(ctx, request.Key, request.Tags, request.Username, request.Password)
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrUnauthorized):
-			fail('A')
-		case errors.Is(err, ErrForbidden):
-			fail('D')
-		default:
-			fail('E')
-		}
+	decoder := json.NewDecoder(bytes.NewReader(msg.Data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Key.Validate() != nil {
+		fail("bad_request")
 		return
 	}
-	payload, err := json.Marshal(value)
-	frameSize := int(min(brokerMax, maxFrame)) - frameHeader
-	if err != nil || len(payload) > maxPayload || frameSize < 1 {
-		fail('E')
-		return
-	}
-	for offset := 0; offset < len(payload) && ctx.Err() == nil; {
-		end := min(len(payload), offset+frameSize)
-		frame := make([]byte, frameHeader+end-offset)
-		frame[0] = 'C'
-		if end == len(payload) {
-			frame[0] = 'F'
-		}
-		binary.BigEndian.PutUint32(frame[1:frameHeader], uint32(offset))
-		copy(frame[frameHeader:], payload[offset:end])
-		if err := publish(msg.Reply, frame); err != nil {
+	value, err := resolve(ctx, request.Key, request.Tags, userID)
+	switch {
+	case errors.Is(err, ErrUnauthorized):
+		fail("unauthorized")
+	case errors.Is(err, ErrForbidden):
+		fail("forbidden")
+	case errors.Is(err, config.ErrInvalid):
+		fail("bad_request")
+	case err != nil || ctx.Err() != nil:
+		fail("unavailable")
+	default:
+		// This also bounds conversion of raw content that cannot fit with any
+		// JSON encoding, without allocating another large buffer for it.
+		limit := min(brokerMax, maxPayload)
+		if int64(len(value.Content)) >= limit {
+			fail("too_large")
 			return
 		}
-		offset = end
+		payload, err := json.Marshal(response{Status: "ok", Snapshot: &value})
+		switch {
+		case err != nil:
+			fail("unavailable")
+		case int64(len(payload)) > limit:
+			fail("too_large")
+		default:
+			_ = publish(msg.Reply, payload)
+		}
 	}
 }

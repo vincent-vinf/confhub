@@ -117,7 +117,9 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 
 ## 客户端读取
 
-以下 HTTP 拉取与 WebSocket 订阅默认启用，可通过 `CONFHUB_CLIENT_HTTP=false` 关闭，并使用独立的 [业务 NATS mTLS](client-transport-security.md) 通道。NATS 默认向 `confhub.client.v1.get.<app>` 请求 `{"key":{...},"tags":{...},"username":"…","password":"…"}`；启用账号认证时必须携带凭据。回复在匹配的 `_INBOX.<app>.<唯一标识>` 按序分帧：每帧首字节 `C` 表示仍有后续帧，`F` 表示结束，`E` 表示请求无效或服务不可用，`A` 表示未认证/凭据错误，`D` 表示无读取权限；`C` 和 `F` 的首字节后是 4 字节大端偏移量，再跟对应片段；客户端按偏移校验连续性。每帧最多 32 KiB（含头部）。删除也返回快照。NATS SDK 订阅按周期读取当前快照，不使用 WebSocket。
+以下 HTTP 拉取与 WebSocket 订阅默认启用，可通过 `CONFHUB_CLIENT_HTTP=false` 关闭，并使用独立的 [业务 NATS mTLS](client-transport-security.md) 通道。NATS 默认向 `confhub.client.v1.get.<app>` 发送 `{"key":{...},"tags":{...}}`，不传 ConfHub 凭据，请求最多 256 KiB。Broker 通过证书映射和 ACL 限定 App，ConfHub 再按 `CONFHUB_CLIENT_NATS_ACCOUNTS` 映射出的本地用户检查读取权限。
+
+回复是 `_INBOX.confhub.<app>.>` 作用域内的单条 JSON 消息，不分片，完整编码回复最多 768 KiB。成功为 `{"status":"ok","snapshot":{...}}`，删除仍使用快照中的现有 tombstone。其他状态为 `unauthorized`（无有效身份）、`forbidden`（无读取权限）、`too_large`（回复过大）、`bad_request`（请求无效）、`unavailable`（服务不可用）。NATS SDK 订阅默认每 2 秒轮询当前快照，不使用 WebSocket。
 
 `POST /api/client/login` 使用控制台用户登录并返回短期客户端令牌：
 
@@ -125,7 +127,7 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 {"account":"reader","username":"reader","password":"…"}
 ```
 
-成功返回 `{"token":"…","expires_in":3600,"username":"reader"}`。`account` 与 `username` 是别名，同时提供时必须相同。`CONFHUB_CLIENT_AUTH` 默认 `required`，对 HTTP/WebSocket 和 NATS 使用同一模式：登录后的 `GET /api/client/config` 和 WebSocket 握手需带 `Authorization: Bearer <token>`；NATS 请求携带同样的账号密码并按同一授权检查；`optional` 对携带凭据的请求按账号授权，匿名请求保留旧行为；`off` 不校验。客户端令牌带 `kind=client`，不能用于 `/api/admin`。详见 [users-permissions.md](users-permissions.md#客户端认证)。
+成功返回 `{"token":"…","expires_in":3600,"username":"reader"}`。`account` 与 `username` 是别名，同时提供时必须相同。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket；standalone/cloud 默认 `required`，此时登录后的 `GET /api/client/config` 和 WebSocket 握手需带 `Authorization: Bearer <token>`；`optional` 对携带凭据的请求按账号授权，匿名请求保留旧行为；`off` 不校验。NATS 不受此开关影响，始终授权。客户端令牌带 `kind=client`，不能用于 `/api/admin`。详见 [users-permissions.md](users-permissions.md#客户端认证)。
 
 `GET /api/client/config?namespace=public&group=DEFAULT_GROUP&name=service&tags=…`
 

@@ -1,11 +1,12 @@
-# Overlay for standalone Compose with an existing mTLS NATS broker.
+# Overlay for standalone Compose with a dedicated strict mTLS business broker/account.
 x-nats: &nats
   environment:
     CONFHUB_CLIENT_HTTP: ${CONFHUB_CLIENT_HTTP:-false}
-    # Client authentication is independent of the transport. Set
-    # CONFHUB_CLIENT_AUTH in .env to required, optional or off.
+    # Business NATS always requires mapped identities and ConfHub grants.
+    # CONFHUB_CLIENT_AUTH only controls HTTP/WebSocket.
     CONFHUB_CLIENT_NATS: "true"
     CONFHUB_CLIENT_NATS_URL: ${CONFHUB_CLIENT_NATS_URL:?set the TLS business NATS URLs}
+    CONFHUB_CLIENT_NATS_ACCOUNTS: ${CONFHUB_CLIENT_NATS_ACCOUNTS:?set the business NATS app-to-user UUID mappings}
     CONFHUB_CLIENT_NATS_SUBJECT: ${CONFHUB_CLIENT_NATS_SUBJECT:-confhub.client.v1.get}
     CONFHUB_CLIENT_NATS_CA_FILE: /run/confhub-nats/ca.crt
     CONFHUB_CLIENT_NATS_CERT_FILE: /run/confhub-nats/client.crt

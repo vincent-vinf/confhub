@@ -68,7 +68,8 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.ClientNATSOptions.CAFile, "client-nats-ca-file", env("CLIENT_NATS_CA_FILE", ""), "PEM CA for business NATS broker verification")
 	f.StringVar(&s.ClientNATSOptions.CertFile, "client-nats-cert-file", env("CLIENT_NATS_CERT_FILE", ""), "business NATS mTLS client certificate")
 	f.StringVar(&s.ClientNATSOptions.KeyFile, "client-nats-key-file", env("CLIENT_NATS_KEY_FILE", ""), "business NATS mTLS client key")
-	f.StringVar(&s.ClientAuth, "client-auth", env("CLIENT_AUTH", "required"), "client authentication for HTTP/WS and NATS: off, optional or required")
+	f.StringVar(&s.ClientNATSOptions.Accounts, "client-nats-accounts", env("CLIENT_NATS_ACCOUNTS", ""), "business NATS app:user UUID bindings (comma-separated)")
+	f.StringVar(&s.ClientAuth, "client-auth", env("CLIENT_AUTH", "required"), "client authentication for HTTP/WS: off, optional or required")
 	// Register string defaults so invalid environment values are rejected rather
 	// than silently replaced by defaults.
 	values := map[string]*string{}

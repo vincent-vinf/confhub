@@ -27,14 +27,16 @@ func (c *Client) initCache(directory string) error {
 		Subject         string `json:",omitempty"`
 		Inbox           string `json:",omitempty"`
 		CertFingerprint string `json:",omitempty"`
-		Username        string `json:",omitempty"`
+		// HTTP cache entries stay separated by the account they were read for.
+		Username string `json:",omitempty"`
 	}{Addresses: addresses, Tags: c.tags}
 	if c.nats != nil {
 		identity.Transport = "nats"
 		identity.Subject = c.nats.subject
 		identity.Inbox = c.nats.inboxPrefix
 		identity.CertFingerprint = c.nats.certFingerprint
-		identity.Username = c.nats.username
+	} else if c.credentials != nil {
+		identity.Username = c.credentials.username
 	}
 	raw, _ := json.Marshal(identity)
 	c.cachePath = filepath.Join(directory, digest(raw))

@@ -18,6 +18,10 @@ var (
 	ErrClosed       = errors.New("confhub: client closed")
 	ErrUnauthorized = errors.New("confhub: client authentication failed")
 	ErrForbidden    = errors.New("confhub: configuration access denied")
+	// ErrTooLarge means a NATS request or reply exceeded its payload limit.
+	ErrTooLarge = errors.New("confhub: NATS request or reply too large")
+	// ErrBadRequest means the NATS request could not be encoded or was rejected as invalid.
+	ErrBadRequest = errors.New("confhub: invalid NATS request")
 )
 
 type Key struct {

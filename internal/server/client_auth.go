@@ -348,37 +348,20 @@ func (s *Server) clientAllowed(c *gin.Context, namespace, group string) bool {
 	return !ok || user.Allows("config.read", namespace, group)
 }
 
-// clientRequestUser applies the configured authentication mode to one request
-// that carries credentials directly (currently the NATS transport). HTTP
-// requests authenticate through clientAuthenticate middleware instead.
-func (s *Server) clientRequestUser(ctx context.Context, username, password string) (storage.User, bool, error) {
-	if s.options.ClientAuth == "" || s.options.ClientAuth == ClientAuthOff {
-		return storage.User{}, false, nil
+// ClientNATSConfig authorizes the local user bound to a broker-ACL-protected
+// app. ClientAuth controls only HTTP/WS; NATS has no anonymous access mode.
+func (s *Server) ClientNATSConfig(ctx context.Context, key config.Key, tags map[string]string, userID string) (config.Effective, error) {
+	if userID == "" {
+		return config.Effective{}, clientnats.ErrUnauthorized
 	}
-	if username == "" && password == "" && s.options.ClientAuth == ClientAuthOptional {
-		return storage.User{}, false, nil
+	user, err := s.clientUsers.user(ctx, s.store, userID)
+	if errors.Is(err, config.ErrNotFound) || err == nil && !user.Enabled {
+		return config.Effective{}, clientnats.ErrUnauthorized
 	}
-	if username == "" || password == "" || len(username) > 64 || len(password) > 72 {
-		return storage.User{}, false, clientnats.ErrUnauthorized
-	}
-	user, err := s.clientCredentials.authenticate(ctx, s.store, username, password)
-	if err != nil {
-		if errors.Is(err, storage.ErrUnauthorized) {
-			return storage.User{}, false, clientnats.ErrUnauthorized
-		}
-		return storage.User{}, false, err
-	}
-	return user, true, nil
-}
-
-// ClientNATSConfig resolves a NATS request and enforces the same account grants
-// as an HTTP read. Authentication is independent of the transport switch.
-func (s *Server) ClientNATSConfig(ctx context.Context, key config.Key, tags map[string]string, username, password string) (config.Effective, error) {
-	user, authenticated, err := s.clientRequestUser(ctx, username, password)
 	if err != nil {
 		return config.Effective{}, err
 	}
-	if authenticated && !user.Allows("config.read", key.Namespace, key.Group) {
+	if !user.Allows("config.read", key.Namespace, key.Group) {
 		return config.Effective{}, clientnats.ErrForbidden
 	}
 	return s.ClientConfig(ctx, key, tags)

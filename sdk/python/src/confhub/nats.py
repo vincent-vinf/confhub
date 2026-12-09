@@ -3,12 +3,12 @@
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import ssl
 import tempfile
-import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,11 +16,12 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 from .types import (
-    MAX_WIRE_BYTES,
+    BadRequest,
     Closed,
     Forbidden,
     Key,
     Snapshot,
+    TooLarge,
     Unauthorized,
     Unavailable,
 )
@@ -28,10 +29,15 @@ from .types import (
 if TYPE_CHECKING:
     from nats.aio.client import Client as NATSClient
 
-_CHUNK_BYTES = 32 << 10
-_FRAME_HEADER_BYTES = 5  # marker + uint32 big-endian byte offset
-_REPLY_SUBJECT_BYTES = 192
-_INBOX_SUFFIX_BYTES = 1 + 32  # dot and UUID hex
+_MAX_REQUEST_BYTES = 256 << 10
+_MAX_REPLY_BYTES = 768 << 10
+_REPLY_ERRORS = {
+    "unauthorized": (Unauthorized, "client authentication required"),
+    "forbidden": (Forbidden, "configuration access denied"),
+    "too_large": (TooLarge, "NATS configuration request or response too large"),
+    "bad_request": (BadRequest, "invalid NATS configuration request"),
+    "unavailable": (Unavailable, "NATS configuration unavailable"),
+}
 _CERT_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.S)
 
 
@@ -40,19 +46,21 @@ class NATSOptions:
     ca_file: str | os.PathLike[str]
     cert_file: str | os.PathLike[str]
     key_file: str | os.PathLike[str]
-    inbox_prefix: str
+    app: str
     subject: str = "confhub.client.v1.get"
     poll_interval: float = 2.0
 
     @property
+    def inbox_prefix(self) -> str:
+        return f"_INBOX.confhub.{self.app}"
+
+    @property
     def request_subject(self) -> str:
-        return f"{self.subject}.{self.inbox_prefix.removeprefix('_INBOX.')}"
+        return f"{self.subject}.{self.app}"
 
     def __post_init__(self) -> None:
-        if not re.fullmatch(r"_INBOX\.[A-Za-z0-9_-]+", self.inbox_prefix):
-            raise ValueError("NATS inbox prefix must be _INBOX.<single literal token>")
-        if len(self.inbox_prefix) + _INBOX_SUFFIX_BYTES > _REPLY_SUBJECT_BYTES:
-            raise ValueError("NATS inbox prefix is too long for a reply subject")
+        if not isinstance(self.app, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.app):
+            raise ValueError("NATS app must match [A-Za-z0-9_-]{1,64}")
         if (
             len(self.subject) > 128
             or self.subject.startswith("_INBOX.")
@@ -85,11 +93,15 @@ class NATSTransport:
         addresses: Sequence[str],
         options: NATSOptions,
         timeout: float,
-        credentials: tuple[str, str] | None = None,
     ) -> None:
         try:
             from nats.aio.client import Client
-            from nats.errors import Error
+            from nats.errors import (
+                AuthenticationExpiredError,
+                AuthorizationError,
+                Error,
+                MaxPayloadError,
+            )
         except ImportError as exc:
             raise ImportError("NATS transport requires confhub-sdk[nats]") from exc
 
@@ -113,14 +125,51 @@ class NATSTransport:
         self._tls = context
         self._factory = Client
         self._transport_error = Error
+        self._authorization_errors = (AuthorizationError, AuthenticationExpiredError)
+        self._broker_denial: type[Unauthorized] | type[Forbidden] | None = None
+        self._max_payload_error = MaxPayloadError
         self._connection: NATSClient | None = None
         self._connect_lock = asyncio.Lock()
         self._active: set[asyncio.Task[Snapshot]] = set()
         self._closed = False
         self._addresses = tuple(addresses)
         self._timeout = timeout
-        self._credentials = credentials
         self.options = options
+
+    def _classify_broker_denial(
+        self, error: Exception | None
+    ) -> type[Unauthorized] | type[Forbidden] | None:
+        if isinstance(error, self._authorization_errors):
+            return Unauthorized
+        if isinstance(error, self._transport_error):
+            # nats-py reports CONNECT rejections and async ACL violations as generic Error.
+            message = str(error).lower().removeprefix("nats: ").strip("'\"")
+            if message in (
+                "authorization violation",
+                "authentication violation",
+                "authentication expired",
+            ):
+                return Unauthorized
+            if message.startswith("permissions violation for "):
+                # This connection is dedicated to the app request subject and reply inbox.
+                return Forbidden
+        return None
+
+    async def _broker_error(self, error: Exception) -> None:
+        denial = self._classify_broker_denial(error)
+        if denial is not None:
+            self._broker_denial = denial
+        else:
+            logging.getLogger("nats.aio.client").error("nats: encountered error", exc_info=error)
+
+    def _raise_broker_denial(self, error: Exception) -> None:
+        denial = self._classify_broker_denial(error) or self._broker_denial
+        # nats-py can close on an async authorization violation without calling error_cb.
+        if denial is None and self._connection is not None and self._connection.is_closed:
+            if isinstance(self._connection.last_error, self._authorization_errors):
+                denial = Unauthorized
+        if denial is not None:
+            raise denial("NATS broker denied authentication or access") from error
 
     async def _connect(self) -> "NATSClient":
         async with self._connect_lock:
@@ -141,6 +190,7 @@ class NATSTransport:
                     inbox_prefix=self.options.inbox_prefix,
                     allow_reconnect=True,
                     connect_timeout=math.ceil(self._timeout),
+                    error_cb=self._broker_error,
                 )
             except BaseException:
                 await self._close_connection(connection)
@@ -149,55 +199,33 @@ class NATSTransport:
             return connection
 
     async def _receive(self, key: Key, tags: str, deadline: float) -> Snapshot:
-        connection = await self._connect()
-        inbox = f"{self.options.inbox_prefix}.{uuid.uuid4().hex}"
         payload = {"key": key.to_dict(), "tags": json.loads(tags)}
-        if self._credentials is not None:
-            payload["username"], payload["password"] = self._credentials
-        request = json.dumps(payload).encode()
-        subscription = await connection.subscribe(
-            inbox, pending_msgs_limit=65536, pending_bytes_limit=2 * MAX_WIRE_BYTES
-        )
-        try:
-            # SUB and PUB are buffered in order on the same connection.
-            await connection.publish(self.options.request_subject, request, reply=inbox)
-            raw = bytearray()
-            while True:
-                if self._closed:
-                    raise Closed("client closed")
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise asyncio.TimeoutError
-                message = await subscription.next_msg(timeout=remaining)
-                chunk = message.data
-                marker = chunk[:1]
-                if chunk == b"A":
-                    raise Unauthorized("client authentication required")
-                if chunk == b"D":
-                    raise Forbidden("configuration access denied")
-                if chunk == b"E":
-                    raise Unavailable("NATS configuration unavailable")
-                if (
-                    not _FRAME_HEADER_BYTES <= len(chunk) <= _CHUNK_BYTES
-                    or marker not in (b"C", b"F")
-                    or (marker == b"C" and len(chunk) == _FRAME_HEADER_BYTES)
-                ):
-                    raise Unavailable("invalid NATS configuration response frame")
-                if int.from_bytes(chunk[1:_FRAME_HEADER_BYTES], "big") != len(raw):
-                    raise Unavailable("invalid NATS configuration response offset")
-                if len(raw) + len(chunk) - _FRAME_HEADER_BYTES > MAX_WIRE_BYTES:
-                    raise Unavailable("NATS configuration response too large")
-                raw.extend(chunk[_FRAME_HEADER_BYTES:])
-                if marker == b"F":
-                    value = Snapshot.from_dict(json.loads(raw))
-                    if value.key != key:
-                        raise Unavailable("NATS configuration response key mismatch")
-                    return value
-        finally:
-            try:
-                await subscription.unsubscribe()
-            except self._transport_error:
-                pass  # The connection may have closed during the request.
+        request = json.dumps(payload, separators=(",", ":")).encode()
+        if len(request) > _MAX_REQUEST_BYTES:
+            raise TooLarge("NATS configuration request too large")
+        connection = await self._connect()
+        max_payload = getattr(connection, "max_payload", None)
+        if max_payload is not None and max_payload > 0 and len(request) > max_payload:
+            raise TooLarge("NATS configuration request exceeds broker max payload")
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        # Native request uses the app inbox prefix plus a mux token and a request token.
+        message = await connection.request(self.options.request_subject, request, timeout=remaining)
+        self._broker_denial = None  # A reply proves that both sides of the broker ACL allowed it.
+        if len(message.data) > _MAX_REPLY_BYTES:
+            raise TooLarge("NATS configuration response too large")
+        reply = json.loads(message.data.decode())
+        status = reply.get("status") if isinstance(reply, dict) else None
+        if status != "ok":
+            if isinstance(status, str) and status in _REPLY_ERRORS:
+                error_type, description = _REPLY_ERRORS[status]
+                raise error_type(description)
+            raise Unavailable("invalid NATS configuration response status")
+        value = Snapshot.from_dict(reply.get("snapshot"))
+        if value.key != key:
+            raise Unavailable("NATS configuration response key mismatch")
+        return value
 
     async def get(self, key: Key, tags: str) -> Snapshot:
         if self._closed:
@@ -211,13 +239,19 @@ class NATSTransport:
             if self._closed:
                 raise Closed("client closed") from None
             raise
+        except self._max_payload_error as exc:
+            raise TooLarge("NATS configuration request exceeds broker max payload") from exc
         except (
             self._transport_error,
             OSError,
             ValueError,
             RecursionError,
             asyncio.TimeoutError,
+            Unavailable,
         ) as exc:
+            self._raise_broker_denial(exc)
+            if isinstance(exc, Unavailable):
+                raise
             raise Unavailable("NATS configuration request failed") from exc
         finally:
             self._active.discard(task)

@@ -1,10 +1,9 @@
 package confhub
 
 import (
-	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,18 +11,49 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+func TestNATSBrokerDenialsAreNotAvailabilityErrors(t *testing.T) {
+	for _, test := range []struct{ broker, want error }{
+		{fmt.Errorf("publish: %w", nats.ErrPermissionViolation), ErrForbidden},
+		{nats.ErrAuthorization, ErrUnauthorized},
+		{nats.ErrAuthRevoked, ErrUnauthorized},
+		{nats.ErrAuthExpired, ErrUnauthorized},
+		{nats.ErrAccountAuthExpired, ErrUnauthorized},
+		{nats.ErrNoResponders, nil},
+		{nats.ErrTimeout, nil},
+		{nil, nil},
+	} {
+		if got := natsDenial(test.broker); got != test.want {
+			t.Errorf("natsDenial(%v) = %v, want %v", test.broker, got, test.want)
+		}
+	}
+}
+
 func TestNATSOptionValidation(t *testing.T) {
 	for _, options := range []Options{
 		{Addresses: []string{"tls://broker"}},
 		{Addresses: []string{"nats://broker"}},
-		{Addresses: []string{"https://server"}, NATS: &NATSOptions{InboxPrefix: "_INBOX.app"}},
-		{Addresses: []string{"tls://broker", "https://server"}, NATS: &NATSOptions{InboxPrefix: "_INBOX.app"}},
+		{Addresses: []string{"https://server"}, NATS: &NATSOptions{App: "app"}},
+		{Addresses: []string{"tls://broker", "https://server"}, NATS: &NATSOptions{App: "app"}},
 	} {
 		if client, err := New(options); err == nil || !strings.Contains(err.Error(), "tls://") {
 			if client != nil {
 				client.Stop()
 			}
 			t.Errorf("expected transport mismatch for %v, got %v", options.Addresses, err)
+		}
+	}
+
+	for _, options := range []Options{
+		{Account: "user"}, {Username: "user"}, {Password: "password"},
+		{Username: "user", Password: "password"},
+	} {
+		options.Addresses = []string{"tls://broker"}
+		options.NATS = &NATSOptions{App: "app"}
+		if c, err := New(options); err == nil || !strings.Contains(err.Error(), "credentials") {
+			if c != nil {
+				c.Stop()
+			}
+			t.Errorf("expected NATS credential rejection, got %v", err)
 		}
 	}
 
@@ -39,20 +69,21 @@ func TestNATSOptionValidation(t *testing.T) {
 		options NATSOptions
 		want    string
 	}{
-		{NATSOptions{}, "inbox prefix"},
-		{NATSOptions{InboxPrefix: "_INBOX.app.*"}, "inbox prefix"},
-		{NATSOptions{InboxPrefix: "_INBOX.app.extra"}, "inbox prefix"},
-		{NATSOptions{InboxPrefix: "_INBOX." + strings.Repeat("a", 163)}, "too long"},
-		{NATSOptions{InboxPrefix: "_INBOX." + strings.Repeat("a", 162)}, "CAFile"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "custom.>"}, "subject"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "custom..get"}, "subject"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "custom. get"}, "subject"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "custom.get+post"}, "subject"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "_INBOX.app"}, "subject"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "a." + strings.Repeat("a", 127)}, "subject"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", Subject: "a." + strings.Repeat("b", 126)}, "CAFile"},
-		{NATSOptions{InboxPrefix: "_INBOX.app", PollInterval: 99 * time.Millisecond}, "poll interval"},
-		{NATSOptions{InboxPrefix: "_INBOX.app-01_a"}, "CAFile"},
+		{NATSOptions{}, "app"},
+		{NATSOptions{App: "app*"}, "app"},
+		{NATSOptions{App: "app.extra"}, "app"},
+		{NATSOptions{App: "app\n"}, "app"},
+		{NATSOptions{App: strings.Repeat("a", 65)}, "app"},
+		{NATSOptions{App: strings.Repeat("a", 64)}, "CAFile"},
+		{NATSOptions{App: "app", Subject: "custom.>"}, "subject"},
+		{NATSOptions{App: "app", Subject: "custom..get"}, "subject"},
+		{NATSOptions{App: "app", Subject: "custom. get"}, "subject"},
+		{NATSOptions{App: "app", Subject: "custom.get+post"}, "subject"},
+		{NATSOptions{App: "app", Subject: "_INBOX.app"}, "subject"},
+		{NATSOptions{App: "app", Subject: "a." + strings.Repeat("a", 127)}, "subject"},
+		{NATSOptions{App: "app", Subject: "a." + strings.Repeat("b", 126)}, "CAFile"},
+		{NATSOptions{App: "app", PollInterval: 99 * time.Millisecond}, "poll interval"},
+		{NATSOptions{App: "App-01_a"}, "CAFile"},
 	} {
 		c, err := New(Options{Addresses: []string{"tls://broker"}, NATS: &tc.options})
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -67,7 +98,7 @@ func TestNATSOptionValidation(t *testing.T) {
 func TestNATSCacheIsolation(t *testing.T) {
 	dir := t.TempDir()
 	address := "tls://broker:4222"
-	baseline := natsTransport{subject: defaultNATSSubject, inboxPrefix: "_INBOX.app", certFingerprint: digest([]byte("cert A"))}
+	baseline := natsTransport{subject: defaultNATSSubject + ".app", inboxPrefix: "_INBOX.confhub.app", certFingerprint: digest([]byte("cert A"))}
 	cachePath := func(transport *natsTransport) string {
 		t.Helper()
 		c := &Client{addresses: []string{address}, tags: "{}", nats: transport}
@@ -82,9 +113,8 @@ func TestNATSCacheIsolation(t *testing.T) {
 	}
 	for _, change := range []func(*natsTransport){
 		func(n *natsTransport) { n.subject = "custom.get" },
-		func(n *natsTransport) { n.inboxPrefix = "_INBOX.other-app" },
+		func(n *natsTransport) { n.inboxPrefix = "_INBOX.confhub.other-app" },
 		func(n *natsTransport) { n.certFingerprint = digest([]byte("cert B")) },
-		func(n *natsTransport) { n.username = "other-user" },
 	} {
 		changed := baseline
 		change(&changed)
@@ -98,77 +128,74 @@ func TestNATSCacheIsolation(t *testing.T) {
 	}
 }
 
-func testNATSFrame(marker byte, offset int, payload []byte) []byte {
-	return append(binary.BigEndian.AppendUint32([]byte{marker}, uint32(offset)), payload...)
+func TestHTTPCacheIsIsolatedByUsername(t *testing.T) {
+	dir := t.TempDir()
+	path := func(username string) string {
+		t.Helper()
+		c := &Client{addresses: []string{"https://server"}, tags: "{}"}
+		if username != "" {
+			c.credentials = &clientCredentials{username: username}
+		}
+		if err := c.initCache(dir); err != nil {
+			t.Fatal(err)
+		}
+		return c.cachePath
+	}
+	anonymous, alice, bob := path(""), path("alice"), path("bob")
+	if anonymous == alice || anonymous == bob || alice == bob {
+		t.Fatal("HTTP cache is shared across accounts")
+	}
+	if path("alice") != alice {
+		t.Fatal("same HTTP account did not reuse its cache")
+	}
 }
 
-func TestReceiveNATSSnapshot(t *testing.T) {
+func TestDecodeNATSReply(t *testing.T) {
 	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "config"}
-	want := Snapshot{Key: key, ID: "config-id", Sequence: 2, Revision: 2, Version: 1, Format: "text", Content: strings.Repeat("\x00", 40000)}
-	wire, err := json.Marshal(want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var chunks [][]byte
-	framePayload := maxNATSChunkBytes - 5
-	offset := 0
-	for len(wire) > framePayload {
-		chunks = append(chunks, testNATSFrame('C', offset, wire[:framePayload]))
-		wire = wire[framePayload:]
-		offset += framePayload
-	}
-	chunks = append(chunks, testNATSFrame('F', offset, wire))
+	live := Snapshot{Key: key, ID: "config-id", Sequence: 2, Revision: 2, Version: 1, Format: "text", Content: strings.Repeat("\x00", 40000)}
 	deleted := Snapshot{Key: key, Sequence: 3, Deleted: true}
-	tombstone, err := json.Marshal(deleted)
-	if err != nil {
-		t.Fatal(err)
+	ok := func(snapshot Snapshot) string {
+		t.Helper()
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return `{"status":"ok","snapshot":` + string(raw) + `}`
 	}
-	oversize := append(tombstone, []byte(strings.Repeat(" ", framePayload+1-len(tombstone)))...)
-	mid := len(tombstone) / 2
-	tooMuchData := make([][]byte, 258)
-	full := make([]byte, framePayload)
-	for i := range tooMuchData {
-		tooMuchData[i] = testNATSFrame('C', i*len(full), full)
+	atLimit := live
+	atLimit.Content = ""
+	atLimit.Content = strings.Repeat("x", maxNATSReplyBytes-len(ok(atLimit)))
+	ceiling := ok(atLimit)
+	if len(ceiling) != 768<<10 {
+		t.Fatalf("reply fixture is %d bytes", len(ceiling))
 	}
+	wrongKey := live
+	wrongKey.Key.Name = "other"
 	for _, tc := range []struct {
-		name    string
-		chunks  [][]byte
-		end     error
-		want    Snapshot
-		wantErr error
+		name, wire string
+		want       Snapshot
+		wantErr    error
 	}{
-		{"ordered chunks", chunks, nil, want, nil},
-		{"tombstone", [][]byte{testNATSFrame('F', 0, tombstone)}, nil, deleted, nil},
-		{"unavailable", [][]byte{[]byte("E")}, nil, Snapshot{}, ErrUnavailable},
-		{"unauthorized", [][]byte{[]byte("A")}, nil, Snapshot{}, ErrUnauthorized},
-		{"forbidden", [][]byte{[]byte("D")}, nil, Snapshot{}, ErrForbidden},
-		{"no responders", nil, nats.ErrNoResponders, Snapshot{}, ErrUnavailable},
-		{"timeout before final", chunks[:len(chunks)-1], context.DeadlineExceeded, Snapshot{}, ErrUnavailable},
-		{"unknown marker", [][]byte{testNATSFrame('X', 0, tombstone)}, nil, Snapshot{}, ErrUnavailable},
-		{"missing offset", [][]byte{[]byte("F{}")}, nil, Snapshot{}, ErrUnavailable},
-		{"nonzero first offset", [][]byte{testNATSFrame('F', 1, tombstone)}, nil, Snapshot{}, ErrUnavailable},
-		{"duplicate frame", [][]byte{chunks[0], chunks[0]}, nil, Snapshot{}, ErrUnavailable},
-		{"reordered frames", [][]byte{chunks[0], chunks[2], chunks[1]}, nil, Snapshot{}, ErrUnavailable},
-		{"gap before final", [][]byte{testNATSFrame('C', 0, tombstone[:mid]), testNATSFrame('F', mid+1, tombstone[mid:])}, nil, Snapshot{}, ErrUnavailable},
-		{"empty continuation", [][]byte{testNATSFrame('C', 0, nil)}, nil, Snapshot{}, ErrUnavailable},
-		{"bad JSON", [][]byte{testNATSFrame('F', 0, []byte("{}{}"))}, nil, Snapshot{}, ErrUnavailable},
-		{"oversize chunk", [][]byte{testNATSFrame('F', 0, oversize)}, nil, Snapshot{}, ErrUnavailable},
-		{"oversize stream", tooMuchData, nil, Snapshot{}, ErrUnavailable},
+		{"single reply", ok(live), live, nil},
+		{"tombstone", ok(deleted), deleted, nil},
+		{"full reply limit", ceiling, atLimit, nil},
+		{"above full reply limit", ceiling + " ", Snapshot{}, ErrTooLarge},
+		{"unauthorized", `{"status":"unauthorized"}`, Snapshot{}, ErrUnauthorized},
+		{"forbidden", `{"status":"forbidden"}`, Snapshot{}, ErrForbidden},
+		{"too large", `{"status":"too_large"}`, Snapshot{}, ErrTooLarge},
+		{"bad request", `{"status":"bad_request"}`, Snapshot{}, ErrBadRequest},
+		{"unavailable", `{"status":"unavailable"}`, Snapshot{}, ErrUnavailable},
+		{"unknown status", `{"status":"other"}`, Snapshot{}, ErrUnavailable},
+		{"missing snapshot", `{"status":"ok"}`, Snapshot{}, ErrUnavailable},
+		{"null snapshot", `{"status":"ok","snapshot":null}`, Snapshot{}, ErrUnavailable},
+		{"wrong key", ok(wrongKey), Snapshot{}, ErrUnavailable},
+		{"trailing JSON", ok(deleted) + `{}`, Snapshot{}, ErrUnavailable},
+		{"legacy frame", "F\x00\x00\x00\x00" + ok(deleted), Snapshot{}, ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := receiveNATSSnapshot(context.Background(), key, func(context.Context) (*nats.Msg, error) {
-				if len(tc.chunks) == 0 {
-					if tc.end == nil {
-						t.Fatal("read past the end of the response")
-					}
-					return nil, tc.end
-				}
-				msg := &nats.Msg{Data: tc.chunks[0]}
-				tc.chunks = tc.chunks[1:]
-				return msg, nil
-			})
+			got, err := decodeNATSReply(key, []byte(tc.wire))
 			if !errors.Is(err, tc.wantErr) || got != tc.want {
-				t.Errorf("receive result mismatch: error=%v, sequence=%d, content bytes=%d", err, got.Sequence, len(got.Content))
+				t.Errorf("reply mismatch: error=%v, sequence=%d, content bytes=%d", err, got.Sequence, len(got.Content))
 			}
 		})
 	}

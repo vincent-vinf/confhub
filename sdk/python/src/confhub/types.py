@@ -113,6 +113,14 @@ class Unavailable(Exception):
     """No server or last-known configuration is available."""
 
 
+class TooLarge(Exception):
+    """The request or response exceeds a transport size limit."""
+
+
+class BadRequest(Exception):
+    """The server rejected an invalid configuration request."""
+
+
 class NotFound(Exception):
     """The server explicitly deleted or has no such configuration."""
 

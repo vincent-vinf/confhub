@@ -141,6 +141,20 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(Unavailable):
                     await restarted.get(self.key)
 
+    async def test_http_disk_cache_is_scoped_by_account(self):
+        with tempfile.TemporaryDirectory() as directory:
+            roots = []
+            for account in (None, "alice", "bob", "alice"):
+                async with AsyncClient(
+                    [self.address],
+                    cache_dir=directory,
+                    username=account,
+                    password="secret" if account else "",
+                ) as client:
+                    roots.append(client._disk._root)
+            self.assertEqual(len(set(roots[:3])), 3)
+            self.assertEqual(roots[1], roots[3])
+
     async def test_watch_reconnect_lower_version_delete_and_rebuild(self):
         received = asyncio.Queue()
         async with AsyncClient([self.address]) as client:

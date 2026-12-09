@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,26 +20,24 @@ import (
 
 const (
 	defaultNATSSubject  = "confhub.client.v1.get"
-	maxNATSChunkBytes   = 32 << 10
-	natsFrameHeader     = 5 // Marker and uint32 big-endian byte offset.
-	maxNATSReplyBytes   = 192
+	maxNATSRequestBytes = 256 << 10
+	maxNATSReplyBytes   = 768 << 10
 	maxNATSSubjectBytes = 128
-	// nats.Conn.NewInbox appends a dot and a 22-byte NUID.
-	natsInboxSuffixBytes = 1 + 22
 )
 
 var (
-	natsInboxPattern   = regexp.MustCompile(`^_INBOX\.[A-Za-z0-9_-]+$`)
+	natsAppPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	natsSubjectPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
 )
 
 // NATSOptions configures verified mutual TLS and polling for the NATS transport.
-// CAFile, CertFile and KeyFile name PEM files; InboxPrefix is required.
+// CAFile, CertFile and KeyFile name PEM files; App is required.
 type NATSOptions struct {
 	CAFile, CertFile, KeyFile string
-	InboxPrefix               string
+	// App identifies the trust group and determines the reply inbox prefix.
+	App string
 	// Subject is the request prefix (default confhub.client.v1.get). The SDK
-	// appends the app token from InboxPrefix to every request subject.
+	// appends App as the final subject token.
 	Subject string
 	// PollInterval defaults to 2 seconds and must be at least 100 milliseconds.
 	PollInterval time.Duration
@@ -50,8 +47,6 @@ type natsTransport struct {
 	conn        *nats.Conn
 	inboxPrefix string
 	subject     string
-	username    string
-	password    string
 	// Fingerprint the leaf DER rather than the file path or PEM encoding.
 	certFingerprint string
 	pollInterval    time.Duration
@@ -97,11 +92,8 @@ func (d *natsDialer) Dial(network, address string) (net.Conn, error) {
 }
 
 func connectNATS(ctx context.Context, addresses []string, timeout time.Duration, options NATSOptions) (*natsTransport, error) {
-	if !natsInboxPattern.MatchString(options.InboxPrefix) {
-		return nil, fmt.Errorf("confhub: NATS inbox prefix must be _INBOX.<token> (letters, digits, _ or -)")
-	}
-	if len(options.InboxPrefix) > maxNATSReplyBytes-natsInboxSuffixBytes {
-		return nil, fmt.Errorf("confhub: NATS inbox prefix is too long for a %d-byte reply subject", maxNATSReplyBytes)
+	if !natsAppPattern.MatchString(options.App) {
+		return nil, fmt.Errorf("confhub: NATS app must be 1 to 64 letters, digits, underscores or hyphens")
 	}
 	if options.Subject == "" {
 		options.Subject = defaultNATSSubject
@@ -136,96 +128,98 @@ func connectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 		u, _ := url.Parse(address)
 		dialer.allowed[u.Host] = true
 	}
+	inboxPrefix := "_INBOX.confhub." + options.App
 	conn, err := nats.Connect(strings.Join(addresses, ","), nats.Secure(tlsConfig),
 		nats.SetCustomDialer(dialer), nats.SkipHostLookup(), nats.Timeout(timeout),
 		nats.MaxReconnects(-1), nats.RetryOnFailedConnect(true), nats.ReconnectBufSize(-1),
-		nats.CustomInboxPrefix(options.InboxPrefix), nats.SyncQueueLen(8192))
+		nats.CustomInboxPrefix(inboxPrefix))
 	if err != nil {
 		return nil, fmt.Errorf("confhub: connect NATS: %w", err)
 	}
 	return &natsTransport{
-		conn: conn, inboxPrefix: options.InboxPrefix, subject: options.Subject + "." + strings.TrimPrefix(options.InboxPrefix, "_INBOX."),
+		conn: conn, inboxPrefix: inboxPrefix, subject: options.Subject + "." + options.App,
 		certFingerprint: digest(cert.Certificate[0]), pollInterval: options.PollInterval,
 	}, nil
 }
 
-func (t *natsTransport) get(ctx context.Context, key Key, tags string) (Snapshot, error) {
-	if ctx.Err() != nil || !t.conn.IsConnected() {
-		return Snapshot{}, ErrUnavailable
+// Broker denials can be asynchronous: a NATS Request may time out after the
+// broker records a permission error. A known denial must not open the cache.
+func natsDenial(err error) error {
+	switch {
+	case errors.Is(err, nats.ErrPermissionViolation):
+		return ErrForbidden
+	case errors.Is(err, nats.ErrAuthorization), errors.Is(err, nats.ErrAuthExpired),
+		errors.Is(err, nats.ErrAuthRevoked), errors.Is(err, nats.ErrAccountAuthExpired):
+		return ErrUnauthorized
+	default:
+		return nil
 	}
-	request, err := json.Marshal(struct {
-		Key      Key             `json:"key"`
-		Tags     json.RawMessage `json:"tags"`
-		Username string          `json:"username,omitempty"`
-		Password string          `json:"password,omitempty"`
-	}{key, json.RawMessage(tags), t.username, t.password})
-	if err != nil {
-		return Snapshot{}, ErrUnavailable
-	}
-	inbox := t.conn.NewInbox()
-	if len(inbox) > maxNATSReplyBytes {
-		return Snapshot{}, ErrUnavailable
-	}
-	sub, err := t.conn.SubscribeSync(inbox)
-	if err != nil {
-		return Snapshot{}, ErrUnavailable
-	}
-	defer sub.Unsubscribe()
-	if sub.SetPendingLimits(8192, 2*maxWireBytes) != nil {
-		return Snapshot{}, ErrUnavailable
-	}
-	// SUB and PUB are transmitted in that order on the connection. A single
-	// Request would unsubscribe after the first chunk.
-	if err := t.conn.PublishRequest(t.subject, inbox, request); err != nil {
-		return Snapshot{}, ErrUnavailable
-	}
-	snapshot, err := receiveNATSSnapshot(ctx, key, sub.NextMsgWithContext)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	// A slow consumer can drop a chunk and later receive a final marker.
-	// Never accept the remaining bytes, even if they still parse as JSON.
-	if dropped, err := sub.Dropped(); err != nil || dropped != 0 {
-		return Snapshot{}, ErrUnavailable
-	}
-	return snapshot, nil
 }
 
-func receiveNATSSnapshot(ctx context.Context, key Key, next func(context.Context) (*nats.Msg, error)) (Snapshot, error) {
-	var raw []byte
-	for {
-		if ctx.Err() != nil {
+func (t *natsTransport) get(ctx context.Context, key Key, tags string) (Snapshot, error) {
+	request, err := json.Marshal(struct {
+		Key  Key             `json:"key"`
+		Tags json.RawMessage `json:"tags"`
+	}{key, json.RawMessage(tags)})
+	if err != nil {
+		return Snapshot{}, ErrBadRequest
+	}
+	if len(request) > maxNATSRequestBytes {
+		return Snapshot{}, ErrTooLarge
+	}
+	if limit := t.conn.MaxPayload(); limit > 0 && int64(len(request)) > limit {
+		return Snapshot{}, ErrTooLarge
+	}
+	if ctx.Err() != nil || !t.conn.IsConnected() {
+		if denial := natsDenial(t.conn.LastError()); denial != nil {
+			return Snapshot{}, denial
+		}
+		return Snapshot{}, ErrUnavailable
+	}
+	msg, err := t.conn.RequestWithContext(ctx, t.subject, request)
+	if errors.Is(err, nats.ErrMaxPayload) {
+		return Snapshot{}, ErrTooLarge
+	}
+	if err != nil {
+		if denial := natsDenial(err); denial != nil {
+			return Snapshot{}, denial
+		}
+		if denial := natsDenial(t.conn.LastError()); denial != nil {
+			return Snapshot{}, denial
+		}
+		return Snapshot{}, ErrUnavailable
+	}
+	return decodeNATSReply(key, msg.Data)
+}
+
+func decodeNATSReply(key Key, data []byte) (Snapshot, error) {
+	if len(data) > maxNATSReplyBytes {
+		return Snapshot{}, ErrTooLarge
+	}
+	var reply struct {
+		Status   string          `json:"status"`
+		Snapshot json.RawMessage `json:"snapshot"`
+	}
+	if json.Unmarshal(data, &reply) != nil {
+		return Snapshot{}, ErrUnavailable
+	}
+	switch reply.Status {
+	case "ok":
+		var snapshot Snapshot
+		if json.Unmarshal(reply.Snapshot, &snapshot) != nil || !snapshot.valid(key) {
 			return Snapshot{}, ErrUnavailable
 		}
-		msg, err := next(ctx) // Also returns ErrNoResponders for a broker 503.
-		if err != nil || len(msg.Data) == 0 || len(msg.Data) > maxNATSChunkBytes {
-			return Snapshot{}, ErrUnavailable
-		}
-		marker := msg.Data[0]
-		if marker == 'A' {
-			return Snapshot{}, ErrUnauthorized
-		}
-		if marker == 'D' {
-			return Snapshot{}, ErrForbidden
-		}
-		// E is a single-byte unavailable reply, not a tombstone. Invalid frames
-		// also fail the pull so Get may use an existing cached snapshot.
-		if (marker != 'C' && marker != 'F') || len(msg.Data) < natsFrameHeader {
-			return Snapshot{}, ErrUnavailable
-		}
-		offset := binary.BigEndian.Uint32(msg.Data[1:natsFrameHeader])
-		chunk := msg.Data[natsFrameHeader:]
-		if offset != uint32(len(raw)) || len(chunk) > maxWireBytes-len(raw) || (marker == 'C' && len(chunk) == 0) {
-			return Snapshot{}, ErrUnavailable
-		}
-		raw = append(raw, chunk...)
-		if marker == 'F' {
-			var snapshot Snapshot
-			if json.Unmarshal(raw, &snapshot) != nil || !snapshot.valid(key) {
-				return Snapshot{}, ErrUnavailable
-			}
-			return snapshot, nil
-		}
+		return snapshot, nil
+	case "unauthorized":
+		return Snapshot{}, ErrUnauthorized
+	case "forbidden":
+		return Snapshot{}, ErrForbidden
+	case "too_large":
+		return Snapshot{}, ErrTooLarge
+	case "bad_request":
+		return Snapshot{}, ErrBadRequest
+	default: // Includes explicit "unavailable" and unrecognized statuses.
+		return Snapshot{}, ErrUnavailable
 	}
 }
 
@@ -240,7 +234,7 @@ func (c *Client) pollNATS(key Key, sub *subscription) {
 		case <-ticker.C:
 			value, err := c.Get(sub.ctx, key)
 			if err != nil && err != ErrNotFound {
-				if errors.Is(err, ErrUnauthorized) || errors.Is(err, ErrForbidden) {
+				if !errors.Is(err, ErrUnavailable) && sub.ctx.Err() == nil && c.ctx.Err() == nil {
 					c.report(err)
 				}
 				continue
