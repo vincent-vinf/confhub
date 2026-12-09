@@ -69,7 +69,7 @@ class Snapshot:
         beta = raw.get("beta", False)
         if type(beta) is not bool:
             raise ValueError("invalid beta marker")
-        if type(deleted) is not bool or len(strings["content"].encode()) > 1 << 20:
+        if type(deleted) is not bool:
             raise ValueError("invalid configuration snapshot")
         valid_version = (
             numbers["version"] == 0 and bool(strings["rule_id"])

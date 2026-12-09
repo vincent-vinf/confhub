@@ -9,7 +9,7 @@ import (
 )
 
 // JSON can expand one raw UTF-8 byte into a six-byte escape. Leave room for
-// metadata while still enforcing the protocol's decoded one-MiB content limit.
+// metadata; the payload size itself is bounded by the transport.
 const maxWireBytes = 8 << 20
 
 var (
@@ -70,5 +70,5 @@ type Snapshot struct {
 }
 
 func (s Snapshot) valid(key Key) bool {
-	return s.Key == key && s.Sequence >= 0 && s.Revision >= 0 && s.Version >= 0 && len(s.Content) <= 1<<20 && utf8.ValidString(s.Content) && (s.Deleted || (s.ID != "" && ((s.Beta && s.Version == 0 && s.RuleID != "") || (!s.Beta && s.Version > 0)) && s.Format != ""))
+	return s.Key == key && s.Sequence >= 0 && s.Revision >= 0 && s.Version >= 0 && utf8.ValidString(s.Content) && (s.Deleted || (s.ID != "" && ((s.Beta && s.Version == 0 && s.RuleID != "") || (!s.Beta && s.Version > 0)) && s.Format != ""))
 }

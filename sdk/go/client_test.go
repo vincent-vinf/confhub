@@ -371,9 +371,9 @@ func TestWatchBacksOffWhenServerImmediatelyClosesConnections(t *testing.T) {
 	}
 }
 
-func TestMaximumEscapedContentSurvivesWatchAndDiskRestart(t *testing.T) {
+func TestContentAboveOneMiBSurvivesWatchAndDiskRestart(t *testing.T) {
 	key := confhub.Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "large"}
-	value := confhub.Snapshot{Key: key, ID: "large", Sequence: 1, Revision: 1, Version: 1, Content: strings.Repeat("\x00", 1<<20), Format: "text"}
+	value := confhub.Snapshot{Key: key, ID: "large", Sequence: 1, Revision: 1, Version: 1, Content: strings.Repeat("\x00", (1<<20)+4096), Format: "text"}
 	var offline atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/client/config" {
@@ -419,7 +419,7 @@ func TestMaximumEscapedContentSurvivesWatchAndDiskRestart(t *testing.T) {
 	for {
 		select {
 		case v := <-received:
-			if len(v.Content) != 1<<20 {
+			if len(v.Content) != (1<<20)+4096 {
 				t.Fatal("content truncated")
 			}
 			if v.Version == 2 {
@@ -438,7 +438,7 @@ done:
 	}
 	defer restarted.Close(context.Background())
 	cached, err := restarted.Get(context.Background(), key)
-	if err != nil || len(cached.Content) != 1<<20 || cached.Source != confhub.Disk {
+	if err != nil || len(cached.Content) != (1<<20)+4096 || cached.Source != confhub.Disk {
 		t.Fatal("large disk cache rejected", err)
 	}
 }

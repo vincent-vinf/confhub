@@ -297,15 +297,15 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.15)
             self.assertLessEqual(self.watch_count, 2, "reconnect storm")
 
-    async def test_maximum_escaped_content_survives_disk_restart(self):
-        self.value = dict(self.value, content="\0" * (1 << 20), format="text")
+    async def test_content_above_one_mib_survives_disk_restart(self):
+        self.value = dict(self.value, content="\0" * ((1 << 20) + 4096), format="text")
         with tempfile.TemporaryDirectory() as directory:
             async with AsyncClient([self.address], cache_dir=directory) as client:
-                self.assertEqual(len((await client.get(self.key)).content), 1 << 20)
+                self.assertEqual(len((await client.get(self.key)).content), (1 << 20) + 4096)
             self.mode = "offline"
             async with AsyncClient([self.address], cache_dir=directory) as client:
                 value = await client.get(self.key)
-                self.assertEqual((len(value.content), value.source), (1 << 20, "disk"))
+                self.assertEqual((len(value.content), value.source), ((1 << 20) + 4096, "disk"))
 
     async def test_disk_snapshot_fences_an_already_running_older_query(self):
         with tempfile.TemporaryDirectory() as directory:
