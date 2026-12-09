@@ -209,6 +209,9 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 			publishStatus(conn.Publish, msg.Reply, "unauthorized")
 			continue
 		}
+		// Wait for a worker slot instead of shedding the request. Bursts must
+		// not fail while other instances still have capacity; the subscription
+		// pending limits bound the queue.
 		select {
 		case slots <- struct{}{}:
 			jobs.Go(func() {
@@ -217,8 +220,8 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 				defer cancel()
 				respond(request, msg, userID, resolve, conn.MaxPayload(), conn.Publish)
 			})
-		default:
-			publishStatus(conn.Publish, msg.Reply, "unavailable")
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 }
