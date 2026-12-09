@@ -39,6 +39,7 @@ type fixture struct {
 	main, beta      string
 	previousMain    string
 	previousVersion int64
+	readback        *publicationReadback
 }
 type distribution struct {
 	Count int     `json:"count"`
@@ -122,6 +123,7 @@ type publication struct {
 	latencies                   []time.Duration
 	version                     int64
 	content                     string
+	mismatches                  int
 }
 type mainPublication struct {
 	config  int
@@ -223,6 +225,8 @@ type report struct {
 	Pass            bool               `json:"pass"`
 	Reasons         []string           `json:"reasons"`
 	CleanupErrors   []string           `json:"cleanup_errors,omitempty"`
+
+	Recovery publicationRecoveryStats `json:"publication_recovery"`
 }
 type observation struct {
 	client, config int
@@ -257,6 +261,7 @@ type runner struct {
 	soakPhase                           atomic.Value
 	soakReady                           atomic.Int64
 	rollbackSuccess, rollbackErrors     atomic.Int64
+	recovery                            publicationRecoveryCounters
 	rollbackEvery                       int
 	soakPath                            string
 	soakSeed                            uint64
@@ -325,8 +330,8 @@ func (r *runner) save(index int, f *fixture, content string, beta bool) (int, er
 	}
 	status, err := r.api(index, "PUT", path(f.key), body, &res)
 	if err == nil {
-		if !res.Changed {
-			return status, fmt.Errorf("load publication was unexpectedly a no-op")
+		if !res.Changed || res.State.ID == "" || res.State.Revision < 1 || res.State.Version < 1 {
+			return status, fmt.Errorf("load publication did not return a changed config state")
 		}
 		if beta {
 			f.beta = content
@@ -488,7 +493,13 @@ func (r *runner) observe(event observation) {
 	}
 	p := r.book.publications[id]
 	if p != nil && (p.config != event.config || p.beta != event.gray || (p.content != "" && p.content != value.Content)) {
-		r.book.invalid++
+		// A prediction for a rejected write doesn't establish which payload
+		// belongs to that version. Structural snapshot checks above still apply.
+		if !p.complete {
+			p.mismatches++
+		} else if p.success {
+			r.book.invalid++
+		}
 		return
 	}
 	if p != nil && !p.seen[event.client] {
@@ -502,6 +513,12 @@ func (r *runner) publish(fi int, beta, measured bool) (int, error, time.Time) {
 }
 
 func (r *runner) deliver(fi int, beta, measured, rollback bool) (int, error, time.Time) {
+	if err := r.resolvePublication(fi); err != nil {
+		if measured {
+			r.recovery.skippedWrites.Add(1)
+		}
+		return 0, err, time.Now()
+	}
 	expected := 0
 	for _, s := range r.subscribers {
 		if s.config == fi && s.gray == beta {
@@ -511,8 +528,9 @@ func (r *runner) deliver(fi int, beta, measured, rollback bool) (int, error, tim
 	f := &r.fixtures[fi]
 	rollback = rollback && !beta && f.previousVersion > 0 && f.previousMain != f.main
 	var rollbackContent string
+	var source int64
 	if rollback {
-		rollbackContent = f.previousMain
+		rollbackContent, source = f.previousMain, f.previousVersion
 	}
 	version := f.state.Version + 1
 	id, content := r.book.register(fi, beta, expected, measured, version, rollbackContent, r.payload)
@@ -520,13 +538,13 @@ func (r *runner) deliver(fi int, beta, measured, rollback bool) (int, error, tim
 	var err error
 	if rollback {
 		body := edit(*f)
-		body["source_version"] = f.previousVersion
+		body["source_version"] = source
 		var response struct {
 			State   state `json:"state"`
 			Changed bool  `json:"changed"`
 		}
 		status, err = r.api(fi, "POST", path(f.key)+"/rollback", body, &response)
-		if err == nil && (!response.Changed || response.State.Version != version) {
+		if err == nil && (!response.Changed || response.State.Version != version || response.State.ID != f.state.ID || response.State.Revision != f.state.Revision+1) {
 			err = fmt.Errorf("rollback did not create expected version %d", version)
 		}
 		if err == nil {
@@ -544,16 +562,27 @@ func (r *runner) deliver(fi int, beta, measured, rollback bool) (int, error, tim
 		status, err = r.save(fi, f, content, beta)
 	}
 	completed := time.Now()
-	r.book.mu.Lock()
-	r.book.publications[id].success = err == nil
-	r.book.publications[id].complete = true
-	r.book.mu.Unlock()
+	uncertain := status == 0 || status == http.StatusOK || status >= 500
+	if err != nil && (uncertain || status == http.StatusConflict) {
+		f.readback = &publicationReadback{
+			id: id, beta: beta, source: source, content: content, uncertain: uncertain, measured: measured,
+			settleUntil: completed.Add(r.timeout),
+		}
+		_ = r.resolvePublication(fi) // If unresolved, the next slot must read back before writing.
+	} else {
+		r.book.completePublication(id, err == nil)
+	}
 	if measured && err != nil {
 		return status, fmt.Errorf("publication HTTP %d", status), completed
 	}
 	return status, err, completed
 }
 func (r *runner) converge(timeout time.Duration) bool {
+	for _, f := range r.fixtures {
+		if f.readback != nil {
+			return false
+		}
+	}
 	deadline := time.Now().Add(timeout)
 	for {
 		all := true
@@ -750,6 +779,20 @@ func (r *runner) phase(duration time.Duration, measured bool) {
 		}
 	}
 	wg.Wait()
+	// Resolve pending writes before checking convergence, with at most one
+	// final read after the remaining grace period if the snapshot is unchanged.
+	if r.ctx.Err() == nil {
+		for i := range r.fixtures {
+			if p := r.fixtures[i].readback; p != nil {
+				wg.Go(func() {
+					if r.resolvePublication(i) == errPublicationSettling && waitSoak(r.ctx, time.Until(p.settleUntil)) {
+						_ = r.resolvePublication(i)
+					}
+				})
+			}
+		}
+		wg.Wait()
+	}
 }
 func (r *runner) cleanup() {
 	for _, s := range r.subscribers {
@@ -806,6 +849,7 @@ func (r *runner) evaluate() {
 	r.out.Publish.finish()
 	r.out.Notifications = r.book.result()
 	r.out.Notifications.RecorderDropped = r.recorderDropped.Load()
+	r.out.Recovery = r.recovery.snapshot()
 	r.out.RollbackSuccess, r.out.RollbackErrors = r.rollbackSuccess.Load(), r.rollbackErrors.Load()
 	r.out.ChurnSuccess, r.out.ChurnErrors = r.churnSuccess.Load(), r.churnErrors.Load()
 	r.out.SoakSeed = r.soakSeed

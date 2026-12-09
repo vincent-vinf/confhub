@@ -117,6 +117,8 @@ type soakSample struct {
 	RollbackErrors       int64               `json:"rollback_errors"`
 	ChurnSuccess         int64               `json:"churn_success"`
 	ChurnErrors          int64               `json:"churn_errors"`
+
+	Recovery publicationRecoveryStats `json:"publication_recovery"`
 }
 
 // startSoak owns its append file and one sampler goroutine. Stop (even after
@@ -149,6 +151,7 @@ func startSoak(r *runner, path string, interval time.Duration) (func() error, er
 			Planned: r.out.Clients, Connected: r.soakReady.Load(),
 			Get:             soakOperationSample{get, get.since(previous.Get.Total)},
 			Publish:         soakOperationSample{publish, publish.since(previous.Publish.Total)},
+			Recovery:        r.recovery.snapshot(),
 			RecorderDropped: dropped, RecorderDroppedDelta: dropped - previous.RecorderDropped,
 			Resources: readSoakResources(), Notification: takeSoakNotifications(&r.book, dropped),
 			RollbackSuccess: r.rollbackSuccess.Load(), RollbackErrors: r.rollbackErrors.Load(),
