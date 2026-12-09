@@ -191,7 +191,7 @@ with Client(
 
 `AsyncClient` 使用同样的 `nats=` 参数。`Get`/`get()` 直接请求 NATS；`Subscribe`/`subscribe()` 按周期通过 NATS 重新读取已订阅的键并通知变化（默认 2 秒，可通过 `PollInterval` / `poll_interval` 调整），不使用 WebSocket，也不保证捕获每个中间版本。NATS 订阅不会作为 WebSocket 连接出现在管理控制台的在线客户端列表。
 
-可选 `Subject` / `subject` 仍配置请求前缀，须与服务端、ACL 一致。NATS v1 与旧版分帧协议不兼容。请求最多 256 KiB，回复为一条最多 768 KiB 的编码 JSON；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。明确的认证或授权拒绝、超限和无效请求不会回退到缓存；Broker 不可达时仍按原离线缓存策略处理。
+可选 `Subject` / `subject` 仍配置请求前缀，须与服务端、ACL 一致。NATS v1 与旧版分帧协议不兼容。请求最多 256 KiB，回复为一条编码 JSON，大小受 Broker 协商的 `max_payload` 限制；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。明确的认证或授权拒绝、超限和无效请求不会回退到缓存；Broker 不可达时仍按原离线缓存策略处理。
 
 ## 共同语义
 

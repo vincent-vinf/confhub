@@ -22,7 +22,7 @@ func TestNamesContentAndTagLimits(t *testing.T) {
 	if (config.Key{Namespace: "public", Group: "DEFAULT_GROUP"}).Validate() == nil {
 		t.Fatal("missing name accepted")
 	}
-	if err := config.ValidateContent("text", strings.Repeat("a", config.MaxContentBytes)); err != nil {
+	if err := config.ValidateContent("text", strings.Repeat("a", 2<<20)); err != nil {
 		t.Fatal(err)
 	}
 	if config.ValidateContent("text", "\xff") == nil {
@@ -140,7 +140,7 @@ func FuzzNamesAndTextValidation(f *testing.F) {
 		f.Add(value)
 	}
 	f.Fuzz(func(t *testing.T, value string) {
-		if len(value) > config.MaxContentBytes+1 {
+		if len(value) > 2<<20 {
 			return
 		}
 		_ = config.ValidateName(value)

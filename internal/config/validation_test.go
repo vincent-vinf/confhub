@@ -32,8 +32,8 @@ func TestPublicationRejectsMalformedDeclaredFormats(t *testing.T) {
 	if err := config.ValidateContent("unknown", "x"); !errors.Is(err, config.ErrInvalid) {
 		t.Fatal("unknown format accepted")
 	}
-	if err := config.ValidateContent("text", strings.Repeat("x", config.MaxContentBytes+1)); !errors.Is(err, config.ErrInvalid) {
-		t.Fatal("oversize content accepted")
+	if err := config.ValidateContent("text", strings.Repeat("x", 2<<20)); err != nil {
+		t.Fatal("large content rejected by a non-transport limit")
 	}
 }
 

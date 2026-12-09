@@ -78,8 +78,9 @@ class NativeRequestTest(unittest.IsolatedAsyncioTestCase):
             await self.transport.get(self.key, "{}")
         self.connection.request.assert_awaited_once()
 
-    async def test_reply_limit_includes_entire_envelope(self):
-        raw = self.response.ljust(768 << 10, b" ")
+    async def test_reply_limit_uses_negotiated_max_payload(self):
+        self.connection.max_payload = 1024
+        raw = self.response.ljust(1024, b" ")
         self.connection.request.return_value = SimpleNamespace(data=raw)
         self.assertEqual(await self.transport.get(self.key, "{}"), self.value)
         self.connection.request.return_value = SimpleNamespace(data=raw + b" ")

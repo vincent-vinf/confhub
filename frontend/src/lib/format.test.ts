@@ -32,5 +32,5 @@ it('格式化 YAML 保留多文档和注释', async () => {
 it('JSON 格式化保留值且报错不返回破坏后的内容', async () => {
   expect(await formatContent('json', '{"a":1}')).toBe('{\n  "a": 1\n}\n')
   await expect(formatContent('json', '{broken')).rejects.toThrow()
-  expect(await validateContent('text', 'a'.repeat(1048577))).toContain('1 MiB')
+  expect(await validateContent('text', 'a'.repeat(1048577))).toBeUndefined()
 })

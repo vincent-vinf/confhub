@@ -49,7 +49,7 @@ docker compose -f compose.yaml -f compose.https.yaml -f compose.nats.yaml up -d 
 
 NATS overlay 默认关闭 HTTP 客户端通道；只有明确设置 `CONFHUB_CLIENT_HTTP=true` 才会同时提供 HTTP。该 overlay 不启动 Broker，Broker 地址需从 ConfHub 容器可达。SDK 需配置 App、Broker CA、应用证书和私钥，见 [Go/Python SDK](sdk.md#nats-mtls)。
 
-这是 NATS v1 的不兼容原地升级：切换前同时更新服务端、SDK、证书映射与 ACL，不要混跑旧版分帧客户端和新版单消息 responder。Broker 必须能承载完整的 768 KiB 编码回复（示例上限为 1 MiB）；协议请求上限为 256 KiB，不支持分片。
+这是 NATS v1 的不兼容原地升级：切换前同时更新服务端、SDK、证书映射与 ACL，不要混跑旧版分帧客户端和新版单消息 responder。配置正文不再有产品级 1 MiB 上限；单条回复受 Broker 协商的 `max_payload` 限制（示例配置为 1 MiB），不再有独立的 768 KiB 常量。协议请求上限仍为 256 KiB，不支持分片。
 
 ## 验证
 

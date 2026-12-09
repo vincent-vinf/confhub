@@ -16,8 +16,8 @@ var (
 	ErrNotEmpty = errors.New("namespace or group is not empty")
 )
 
-const MaxContentBytes = 1 << 20
-
+// Content size is bounded by each transport: the HTTP body limit or the
+// broker's negotiated max_payload, not by a configuration policy.
 type Key struct {
 	Namespace string `json:"namespace"`
 	Group     string `json:"group"`

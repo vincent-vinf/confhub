@@ -98,7 +98,7 @@ func TestResponseEnvelope(t *testing.T) {
 		{name: "password", request: strings.TrimSuffix(exampleRequest, "}") + `,"password":"secret"}`, status: "bad_request"},
 		{name: "user ID", request: strings.TrimSuffix(exampleRequest, "}") + `,"user_id":"` + anotherUser + `"}`, status: "bad_request"},
 		{name: "trailing JSON", request: exampleRequest + ` {}`, status: "bad_request"},
-		{name: "encoded size", content: strings.Repeat("\n", 400000), status: "too_large", resolved: true},
+		{name: "broker size after escaping", content: strings.Repeat("\n", 600000), status: "too_large", resolved: true},
 		{name: "broker size", content: strings.Repeat("g", 1000), status: "too_large", resolved: true, limit: 1024},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,7 +190,7 @@ func TestRealMTLSBroker(t *testing.T) {
 		case "large":
 			value.Content = strings.Repeat(tags["env"], 150000)
 		case "oversize":
-			value.Content = strings.Repeat("\n", 400000)
+			value.Content = strings.Repeat("\n", 600000) // 1.2 MiB once JSON-escaped
 		}
 		return value, nil
 	}

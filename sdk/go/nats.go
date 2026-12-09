@@ -21,7 +21,6 @@ import (
 const (
 	defaultNATSSubject  = "confhub.client.v1.get"
 	maxNATSRequestBytes = 256 << 10
-	maxNATSReplyBytes   = 768 << 10
 	maxNATSSubjectBytes = 128
 )
 
@@ -189,11 +188,12 @@ func (t *natsTransport) get(ctx context.Context, key Key, tags string) (Snapshot
 		}
 		return Snapshot{}, ErrUnavailable
 	}
-	return decodeNATSReply(key, msg.Data)
+	return decodeNATSReply(key, msg.Data, t.conn.MaxPayload())
 }
 
-func decodeNATSReply(key Key, data []byte) (Snapshot, error) {
-	if len(data) > maxNATSReplyBytes {
+// The broker's negotiated max_payload is the only reply-size policy.
+func decodeNATSReply(key Key, data []byte, limit int64) (Snapshot, error) {
+	if limit > 0 && int64(len(data)) > limit {
 		return Snapshot{}, ErrTooLarge
 	}
 	var reply struct {

@@ -73,7 +73,6 @@ func TestRejectsUnsafeOrInconsistentPackages(t *testing.T) {
 		"unknown type":       {{"G/app", "a"}, {".metadata.yml", strings.ReplaceAll(meta, "text", "unknown")}},
 		"invalid json":       {{"G/app", "{"}, {".metadata.yml", strings.ReplaceAll(meta, "text", "json")}},
 		"invalid UTF8":       {{"G/app", string([]byte{255})}, {".metadata.yml", meta}},
-		"oversized body":     {{"G/app", strings.Repeat("a", (1<<20)+1)}, {".metadata.yml", meta}},
 		"extra document":     {{"G/app", "ok"}, {".metadata.yml", meta + "---\nmetadata: []\n"}},
 	}
 	for name, entries := range cases {
@@ -82,6 +81,15 @@ func TestRejectsUnsafeOrInconsistentPackages(t *testing.T) {
 				t.Fatalf("unsafe package accepted: %v", err)
 			}
 		})
+	}
+}
+
+func TestAcceptsContentAboveTheOldOneMiBLimit(t *testing.T) {
+	meta := "metadata:\n- group: G\n  dataId: app\n  type: text\n"
+	body := strings.Repeat("a", (1<<20)+1)
+	p, err := configarchive.Parse(nacosZIP(t, [][2]string{{"G/app", body}, {".metadata.yml", meta}}))
+	if err != nil || len(p.Items) != 1 || p.Items[0].Content != body {
+		t.Fatalf("large body rejected by a non-transport limit: %v", err)
 	}
 }
 

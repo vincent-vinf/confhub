@@ -29,10 +29,10 @@ import (
 
 const (
 	DefaultSubject = "confhub.client.v1.get"
-	maxPayload     = 768 << 10 // encoded reply, including the JSON envelope
-	maxRequest     = 256 << 10 // permits a full set of JSON-escaped tags
-	inboxBase      = "_INBOX.confhub."
-	parallelReads  = 8
+	// Replies are bounded only by the broker's negotiated max_payload.
+	maxRequest    = 256 << 10 // permits a full set of JSON-escaped tags
+	inboxBase     = "_INBOX.confhub."
+	parallelReads = 8
 )
 
 var (
@@ -260,9 +260,9 @@ func respond(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve,
 	case err != nil || ctx.Err() != nil:
 		fail("unavailable")
 	default:
-		// This also bounds conversion of raw content that cannot fit with any
-		// JSON encoding, without allocating another large buffer for it.
-		limit := min(brokerMax, maxPayload)
+		// This also avoids marshalling content that cannot fit in the broker's
+		// negotiated max_payload, without allocating another large buffer for it.
+		limit := brokerMax
 		if int64(len(value.Content)) >= limit {
 			fail("too_large")
 			return

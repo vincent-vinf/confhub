@@ -164,9 +164,10 @@ func TestDecodeNATSReply(t *testing.T) {
 	}
 	atLimit := live
 	atLimit.Content = ""
-	atLimit.Content = strings.Repeat("x", maxNATSReplyBytes-len(ok(atLimit)))
+	const limit = 1 << 20
+	atLimit.Content = strings.Repeat("x", limit-len(ok(atLimit)))
 	ceiling := ok(atLimit)
-	if len(ceiling) != 768<<10 {
+	if len(ceiling) != limit {
 		t.Fatalf("reply fixture is %d bytes", len(ceiling))
 	}
 	wrongKey := live
@@ -193,7 +194,7 @@ func TestDecodeNATSReply(t *testing.T) {
 		{"legacy frame", "F\x00\x00\x00\x00" + ok(deleted), Snapshot{}, ErrUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := decodeNATSReply(key, []byte(tc.wire))
+			got, err := decodeNATSReply(key, []byte(tc.wire), limit)
 			if !errors.Is(err, tc.wantErr) || got != tc.want {
 				t.Errorf("reply mismatch: error=%v, sequence=%d, content bytes=%d", err, got.Sequence, len(got.Content))
 			}

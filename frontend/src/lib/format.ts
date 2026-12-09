@@ -1,11 +1,9 @@
-import { bytes } from './config'
 import type { Format } from './types'
 
 export async function validateContent(
   format: Format,
   content: string,
 ): Promise<string | undefined> {
-  if (bytes(content) > 1048576) return '单份配置内容不能超过 1 MiB。'
   try {
     switch (format) {
       case 'json':

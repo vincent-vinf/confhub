@@ -13,7 +13,7 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// Run against a dedicated verified mTLS broker with max_payload >= 1 MiB.
+// Run against a dedicated verified mTLS broker with a negotiated max_payload.
 func TestNATSBrokerIntegration(t *testing.T) {
 	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
 	if address == "" {
@@ -30,8 +30,9 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	if !responder.conn.IsConnected() {
 		t.Fatalf("test responder failed to connect: %v", responder.conn.LastError())
 	}
-	if limit := responder.conn.MaxPayload(); limit <= maxNATSReplyBytes {
-		t.Fatalf("broker max_payload=%d; need to be able to send a %d byte reply to test rejection", limit, maxNATSReplyBytes+1)
+	limit := responder.conn.MaxPayload()
+	if limit < 64<<10 {
+		t.Fatalf("broker max_payload=%d; need at least 64 KiB for the full-reply check", limit)
 	}
 	clientOptions := Options{Addresses: []string{address}, Tags: map[string]string{"env": "test"}, NATS: &options, CacheDir: t.TempDir()}
 	newClient := func() *Client {
@@ -147,18 +148,14 @@ func TestNATSBrokerIntegration(t *testing.T) {
 		t.Fatalf("cancelled Get: snapshot=%t, error %v; want context.Canceled", value != (Snapshot{}), err)
 	}
 
-	// Pad with configuration text so both replies are otherwise-valid JSON
-	// envelopes, and the oversized one would replace the cached revision.
+	// The broker's max_payload is the only reply ceiling: a reply at that
+	// limit must arrive intact. Larger replies are rejected by the broker or
+	// by the responder before they reach the client.
 	exact := snapshot(2, "")
-	exact.Content = strings.Repeat("x", maxNATSReplyBytes-len(envelope("ok", &exact)))
+	exact.Content = strings.Repeat("x", int(limit)-len(envelope("ok", &exact)))
 	setReply(envelope("ok", &exact))
 	if value, err := c.Get(ctx, key); err != nil || value.Content != exact.Content || value.Source != Online {
 		t.Fatalf("Get at reply ceiling: content size %d, source %q, error %v", len(value.Content), value.Source, err)
-	}
-	oversized := snapshot(3, exact.Content+"x")
-	setReply(envelope("ok", &oversized))
-	if value, err := c.Get(ctx, key); !errors.Is(err, ErrTooLarge) || value != (Snapshot{}) {
-		t.Fatalf("oversized reply accepted: sequence %d, source %q, error %v", value.Sequence, value.Source, err)
 	}
 
 	// SDK tag validation limits ordinary payloads below the wire ceiling.

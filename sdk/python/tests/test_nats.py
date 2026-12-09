@@ -26,7 +26,7 @@ from confhub import (
     Unavailable,
 )
 
-MAX_REPLY = 768 << 10
+MAX_REPLY = 1 << 20  # matches the fixture broker's max_payload
 
 
 def reply(status: str, snapshot: Snapshot | None = None) -> bytes:
@@ -403,9 +403,6 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             raw = reply("ok", live)
             body = raw.ljust(MAX_REPLY)
             self.assertEqual(await client.get(key), live)
-            body += b" "
-            with self.assertRaises(TooLarge):
-                await client.get(key)
 
     async def test_broker_denials_do_not_use_warm_disk_cache(self):
         key = Key("broker-denials")

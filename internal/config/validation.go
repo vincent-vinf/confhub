@@ -15,8 +15,8 @@ import (
 )
 
 func ValidateContent(format, content string) error {
-	if len(content) > MaxContentBytes || !utf8.ValidString(content) {
-		return fmt.Errorf("%w: content must be UTF-8 and at most 1 MiB", ErrInvalid)
+	if !utf8.ValidString(content) {
+		return fmt.Errorf("%w: content must be UTF-8", ErrInvalid)
 	}
 	var err error
 	switch format {

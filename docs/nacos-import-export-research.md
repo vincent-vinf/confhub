@@ -163,7 +163,7 @@ YAML 使用 SafeConstructor 和自定义 ConfigMetadata 构造器，不是任意
 1. 优先兼容 `.metadata.yml` 新格式；如需旧格式，单独声明其 type/desc 丢失和 appName 解析限制。导出面向 Nacos 时使用新格式。
 2. 显式选择目标 namespace，并映射 `Nacos group/dataId → ConfHub group/name`。ZIP 没有源 namespace，不能自动恢复；不要自动把旧环境空 ID 当作合法 ConfHub namespace。
 3. 写入前预检全包：路径、重复 key、metadata 配对、UTF-8、配置数量、解压字节数和冲突。明确选择“整包事务”或“逐项成功”语义，不将 Nacos 的 ABORT 描述为自动回滚。
-4. ConfHub 名称要求 1–128 UTF-8 字节，禁 `/`、反斜杠、NUL、CR/LF 和首尾空白；正文上限 1 MiB。先预检再呈现差异与失败明细。[现有名称与正文限制](../internal/config/types.go)
+4. ConfHub 名称要求 1–128 UTF-8 字节，禁 `/`、反斜杠、NUL、CR/LF 和首尾空白；正文不设产品级上限，受导入 ZIP/请求体限制。先预检再呈现差异与失败明细。[现有名称与正文限制](../internal/config/types.go)
 5. `type` 映射到 ConfHub format，`desc` 映射到 description；缺失/未知 type 应按明确规则选择 text 或拒绝，不能静默假定扩展名正确。当前支持 text/json/yaml/toml/xml/properties/ini。[现有格式校验](../internal/config/validation.go)
 6. appName、configTags 与 SDK 灰度标签不是同一概念，不自动映射为 ConfHub 灰度规则；历史、beta、规则和权限需另行迁移，不能从此 ZIP 恢复。
 

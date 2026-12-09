@@ -75,7 +75,7 @@ Go 使用 `-race`。Python 检查异步任务、线程、连接的关闭与取�
 ### HTTP 与 WebSocket 集成
 
 - 管理登录、错误密码、JWT 过期/签名/算法、同源校验、操作确认及对应错误码；HTTP/WebSocket 客户端登录、Bearer 令牌、账号授权过滤、无权限拒绝及令牌撤销。
-- 业务 NATS：验证 mTLS 证书映射、跨组请求/回复 ACL（包括两级 inbox 后缀）、独立 responder 权限、App 到本地 UUID 映射及无权限拒绝；检查 `CONFHUB_CLIENT_AUTH=off` 也不放行，覆盖 256 KiB 请求与 768 KiB 编码回复上限、单条 JSON envelope、删除及轮询，不与复制通道混测。
+- 业务 NATS：验证 mTLS 证书映射、跨组请求/回复 ACL（包括两级 inbox 后缀）、独立 responder 权限、App 到本地 UUID 映射及无权限拒绝；检查 `CONFHUB_CLIENT_AUTH=off` 也不放行，覆盖 256 KiB 请求与 Broker `max_payload` 编码回复上限、单条 JSON envelope、删除及轮询，不与复制通道混测。
 - 密码修改影响后续登录，重启不覆盖已保存密码；改密、重置密码和启停账号使旧令牌在各实例失效；退出只清除浏览器 Cookie。
 - 名称路径编码、输入格式、大小限制、分页游标、非法请求、未知 API 与静态资源路由。
 - 客户端返回正文、格式、身份、版本/beta、命中规则和删除状态；管理试算、GET 和订阅结果一致。

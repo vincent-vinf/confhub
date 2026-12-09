@@ -82,7 +82,7 @@ func Validate(items []Item) error {
 			return invalid("invalid description: " + key)
 		}
 		if err := config.ValidateContent(item.Format, item.Content); err != nil {
-			return invalid(key + ": invalid content or unsupported format (UTF-8, at most 1 MiB)")
+			return invalid(key + ": invalid content or unsupported format (UTF-8)")
 		}
 		return nil
 	}
@@ -143,7 +143,7 @@ func Parse(data []byte) (Package, error) {
 		if f.UncompressedSize64 > uint64(remaining) {
 			return result, invalid("archive exceeds 64 MiB uncompressed")
 		}
-		limit := int64(config.MaxContentBytes)
+		limit := remaining
 		if name == metadataName {
 			limit = MaxBytes
 		}

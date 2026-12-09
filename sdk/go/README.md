@@ -42,7 +42,7 @@ client, err := confhub.New(confhub.Options{
 
 必填的 `App` 取代 `InboxPrefix`，表示配置互信组。SDK 从 `billing` 派生 `confhub.client.v1.get.billing` 和 `_INBOX.confhub.billing`；Broker 必须通过 `verify_and_map` 限制应用只发布自己的请求并订阅 `_INBOX.confhub.billing.>`（原生客户端可追加一级或两级后缀）。同组副本可以共用证书和 App 且彼此互信；不同组必须用独立证书与私钥。可选 `NATSOptions.Subject` 仍是请求前缀；须与服务端和 Broker ACL 一致。
 
-NATS v1 不兼容旧版分帧协议，请同时升级 SDK 与服务端。单次请求最多 256 KiB，只接收一条最多 768 KiB 的编码 JSON 回复：`{"status":"ok","snapshot":{...}}`，删除仍使用现有 tombstone。其他状态为 `unauthorized`（`ErrUnauthorized`）、`forbidden`（`ErrForbidden`）、`too_large`（`ErrTooLarge`）、`bad_request`（`ErrBadRequest`）或 `unavailable`（`ErrUnavailable`）。
+NATS v1 不兼容旧版分帧协议，请同时升级 SDK 与服务端。单次请求最多 256 KiB，只接收一条编码 JSON 回复，大小受 Broker 协商的 `max_payload` 限制：`{"status":"ok","snapshot":{...}}`，删除仍使用现有 tombstone。其他状态为 `unauthorized`（`ErrUnauthorized`）、`forbidden`（`ErrForbidden`）、`too_large`（`ErrTooLarge`）、`bad_request`（`ErrBadRequest`）或 `unavailable`（`ErrUnavailable`）。
 
 NATS 模式下，`Subscribe` 首先通过 `Get` 读取快照，然后为每个已订阅键轮询当前快照（默认 2 秒，最短 100 毫秒）。它不是推送，因而可能跳过两次轮询之间发生的中间版本，包括短暂删除。只通知观察到的变化，并按常规处理删除和回调去重。broker 无响应时仍可读取已有的内存或磁盘缓存。
 

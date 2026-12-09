@@ -30,7 +30,6 @@ if TYPE_CHECKING:
     from nats.aio.client import Client as NATSClient
 
 _MAX_REQUEST_BYTES = 256 << 10
-_MAX_REPLY_BYTES = 768 << 10
 _REPLY_ERRORS = {
     "unauthorized": (Unauthorized, "client authentication required"),
     "forbidden": (Forbidden, "configuration access denied"),
@@ -205,7 +204,8 @@ class NATSTransport:
             raise TooLarge("NATS configuration request too large")
         connection = await self._connect()
         max_payload = getattr(connection, "max_payload", None)
-        if max_payload is not None and max_payload > 0 and len(request) > max_payload:
+        limit = max_payload if isinstance(max_payload, int) and max_payload > 0 else 0
+        if limit and len(request) > limit:
             raise TooLarge("NATS configuration request exceeds broker max payload")
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
@@ -213,7 +213,7 @@ class NATSTransport:
         # Native request uses the app inbox prefix plus a mux token and a request token.
         message = await connection.request(self.options.request_subject, request, timeout=remaining)
         self._broker_denial = None  # A reply proves that both sides of the broker ACL allowed it.
-        if len(message.data) > _MAX_REPLY_BYTES:
+        if limit and len(message.data) > limit:
             raise TooLarge("NATS configuration response too large")
         reply = json.loads(message.data.decode())
         status = reply.get("status") if isinstance(reply, dict) else None
