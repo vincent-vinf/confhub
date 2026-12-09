@@ -73,6 +73,7 @@ type streamRow struct {
 	ID            int `gorm:"primaryKey;autoIncrement:false"`
 	Sequence      int64
 	PurgedThrough int64
+	UsersSequence int64
 }
 
 func (streamRow) TableName() string { return "change_stream" }

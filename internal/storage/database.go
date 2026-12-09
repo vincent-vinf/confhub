@@ -26,7 +26,7 @@ import (
 //go:embed migrations/*/*.sql
 var migrations embed.FS
 
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 type Store struct {
 	db                 *gorm.DB
@@ -34,6 +34,7 @@ type Store struct {
 	dialect            string
 	readOnly           atomic.Bool
 	managementReadOnly atomic.Bool
+	userReplication    bool // Set before startup.
 }
 
 var ErrReadOnly = errors.New("instance is read-only")

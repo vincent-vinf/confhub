@@ -27,6 +27,7 @@ type Settings struct {
 	Role, ReplicationTransport, ReplicationURL, ReplicationToken, ReplicationSubject string
 	ReplicationLease, ReplicationStandbyInterval                                     time.Duration
 	ReadOnly                                                                         bool
+	ReplicationUsers                                                                 bool
 	ReplicationNATSOptions                                                           []nats.Option
 	ClientHTTP, ClientNATS                                                           bool
 	ClientNATSOptions                                                                clientnats.Options
@@ -58,6 +59,8 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.ReplicationURL, "replication-url", env("REPLICATION_URL", ""), "cloud WebSocket endpoint or NATS broker URL")
 	f.StringVar(&s.ReplicationToken, "replication-token", env("REPLICATION_TOKEN", ""), "dedicated cloud-edge token (at least 32 bytes)")
 	f.StringVar(&s.ReplicationSubject, "replication-subject", env("REPLICATION_SUBJECT", "confhub.replication"), "NATS replication subject prefix")
+	replicationUsers, replicationUsersErr := strconv.ParseBool(env("REPLICATION_USERS", "false"))
+	f.BoolVar(&s.ReplicationUsers, "replication-users", replicationUsers, "replicate cloud users to edge over verified TLS")
 	var natsTLS transport.NATSClientTLS
 	tlsRequired := f.String("replication-tls-required", env("REPLICATION_TLS_REQUIRED", "false"), "require verified TLS for NATS replication")
 	f.StringVar(&natsTLS.CAFile, "replication-tls-ca-file", env("REPLICATION_TLS_CA_FILE", ""), "PEM CA bundle for NATS replication (default: system roots)")
@@ -102,14 +105,18 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 		if v.Name == "read-only" {
 			readOnlyErr = nil
 		}
+		if v.Name == "replication-users" {
+			replicationUsersErr = nil
+		}
 		if v.Name == "client-auth" {
 			clientAuthConfigured = true
 		}
 	})
-	// Edge management writes are disabled, so console users (other than the
-	// bootstrap admin) cannot be created locally. Preserve anonymous edge
-	// clients unless the deployment explicitly opts into required auth.
-	if s.Role == "edge" && !clientAuthConfigured {
+	if replicationUsersErr != nil {
+		return s, fmt.Errorf("replication-users must be boolean")
+	}
+	// Preserve legacy edge client access unless replicated users are enabled.
+	if s.Role == "edge" && !s.ReplicationUsers && !clientAuthConfigured {
 		s.ClientAuth = "optional"
 	}
 	if readOnlyErr != nil {
@@ -166,6 +173,9 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	if s.Role != "standalone" && s.Role != "cloud" && s.Role != "edge" {
 		return s, fmt.Errorf("role must be standalone, cloud or edge")
 	}
+	if s.ReplicationUsers && s.Role == "standalone" {
+		return s, fmt.Errorf("replication-users requires cloud or edge role")
+	}
 	if s.ReadOnly && s.Role != "standalone" {
 		return s, fmt.Errorf("read-only requires standalone role; edge already rejects management writes and must persist replication data")
 	}
@@ -207,10 +217,15 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 				}
 				natsTLS.Required = natsTLS.Required || u.Scheme == "tls"
 			}
+			if s.ReplicationUsers && !natsTLS.Required {
+				return s, fmt.Errorf("replication-users requires verified NATS TLS (replication-tls-required or tls://)")
+			}
 			s.ReplicationNATSOptions, err = natsTLS.Options()
 			if err != nil {
 				return s, err
 			}
+		} else if s.Role == "cloud" && s.ReplicationUsers && !s.HTTPS.Enabled {
+			return s, fmt.Errorf("replication-users over WebSocket requires HTTPS on the cloud listener")
 		} else if s.Role == "edge" {
 			u, err := url.Parse(s.ReplicationURL)
 			if err != nil || u.Host == "" || u.Fragment != "" || u.RawQuery != "" {
@@ -218,6 +233,9 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 			}
 			if (u.Scheme != "ws" && u.Scheme != "wss") || u.User != nil {
 				return s, fmt.Errorf("websocket replication-url must use ws or wss without user info")
+			}
+			if s.ReplicationUsers && u.Scheme != "wss" {
+				return s, fmt.Errorf("replication-users requires a wss:// replication-url")
 			}
 		}
 	}

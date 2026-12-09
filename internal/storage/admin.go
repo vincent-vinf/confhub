@@ -38,7 +38,7 @@ func (s *Store) InitializeAdmin(ctx context.Context, password string) error {
 	if err != nil {
 		return err
 	}
-	tx, _, err := s.beginMutation(ctx)
+	tx, sequence, err := s.beginMutation(ctx)
 	if err != nil {
 		return err
 	}
@@ -52,7 +52,7 @@ func (s *Store) InitializeAdmin(ctx context.Context, password string) error {
 	if err = tx.Create(&row).Error; err != nil {
 		return err
 	}
-	return tx.Commit().Error
+	return commitUserMutation(tx, sequence)
 }
 func (s *Store) ChangePassword(ctx context.Context, id string, authVersion int64, oldPassword, newPassword string) error {
 	if err := s.writable(); err != nil {
@@ -75,12 +75,17 @@ func (s *Store) ChangePassword(ctx context.Context, id string, authVersion int64
 	if err != nil {
 		return err
 	}
-	result := s.db.WithContext(ctx).Model(&userRow{}).Where("id = ? AND auth_version = ? AND password_hash = ? AND enabled = ?", id, authVersion, row.PasswordHash, true).Updates(map[string]any{"password_hash": string(hash), "auth_version": gorm.Expr("auth_version + 1"), "revision": gorm.Expr("revision + 1")})
+	tx, sequence, err := s.beginMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result := tx.Model(&userRow{}).Where("id = ? AND auth_version = ? AND password_hash = ? AND enabled = ?", id, authVersion, row.PasswordHash, true).Updates(map[string]any{"password_hash": string(hash), "auth_version": gorm.Expr("auth_version + 1"), "revision": gorm.Expr("revision + 1")})
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected != 1 {
 		return config.ErrConflict
 	}
-	return nil
+	return commitUserMutation(tx, sequence)
 }

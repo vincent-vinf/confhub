@@ -18,6 +18,7 @@ import (
 
 	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/config"
+	"github.com/vincent-vinf/confhub/internal/replication"
 	"github.com/vincent-vinf/confhub/internal/server"
 	"github.com/vincent-vinf/confhub/internal/storage"
 	"github.com/vincent-vinf/confhub/internal/syncer"
@@ -71,6 +72,50 @@ func clientLogin(t *testing.T, base, account, username, password string, want in
 		t.Fatalf("invalid login response: %s (%v)", body, err)
 	}
 	return result.Token
+}
+
+func TestEdgeClientLoginUsesCloudUserAndInvalidatesLegacyTokens(t *testing.T) {
+	cloud, edge := testutil.Store(t), testutil.Store(t)
+	ctx := t.Context()
+	if _, err := cloud.CreateUser(ctx, "reader", "reader-password", storage.UserInput{Enabled: true, Grants: []storage.Grant{{Access: "read"}}}); err != nil {
+		t.Fatal(err)
+	}
+	opts := server.Options{JWTSecret: clientAuthSecret, JWTExpiry: time.Hour, ClientAuth: server.ClientAuthRequired}
+	cloudApp, err := server.New(cloud, nil, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloudHTTP := httptest.NewServer(cloudApp.Handler())
+	defer cloudHTTP.Close()
+	// A pre-activation token using the same configured signing key, user ID and
+	// auth version must still be rejected after the authority has changed.
+	oldToken := clientLogin(t, cloudHTTP.URL, "", "reader", "reader-password", 200)
+	cloud.EnableUserReplication()
+	edge.EnableUserReplication()
+	opts.Edge, opts.ReplicationUsers = true, true
+	edgeApp, err := server.New(edge, nil, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeHTTP := httptest.NewServer(edgeApp.Handler())
+	defer edgeHTTP.Close()
+	clientLogin(t, edgeHTTP.URL, "", "reader", "not-yet-replicated", 401)
+	lease, ok, err := edge.AcquireMirrorLease(ctx, "worker", time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("acquire mirror lease: %v, %v", ok, err)
+	}
+	var buffer bytes.Buffer
+	batch, err := cloud.Export(ctx, replication.Cursor{}, &buffer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := edge.ApplyMirror(ctx, lease, batch, &buffer); err != nil {
+		t.Fatal(err)
+	}
+	const missing = "/api/client/config?name=missing"
+	clientAuthRequest(t, edgeHTTP.URL, "GET", missing, oldToken, 401)
+	newToken := clientLogin(t, edgeHTTP.URL, "", "reader", "reader-password", 200)
+	clientAuthRequest(t, edgeHTTP.URL, "GET", missing, newToken, 404)
 }
 
 func TestClientCredentialsShareConsoleGrants(t *testing.T) {

@@ -2,6 +2,7 @@ package storage_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"sync"
 	"testing"
@@ -10,6 +11,85 @@ import (
 	"github.com/vincent-vinf/confhub/internal/storage"
 	"github.com/vincent-vinf/confhub/internal/testutil"
 )
+
+func TestUserMutationWatermark(t *testing.T) {
+	dsn := testutil.Database(t)
+	if err := storage.Migrate("postgres", dsn, false); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	s, err := storage.Open(ctx, "postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	check := func(wantSequence, wantUsersSequence int64) {
+		t.Helper()
+		var sequence, usersSequence int64
+		if err := db.QueryRowContext(ctx, "SELECT sequence, users_sequence FROM change_stream WHERE id = 1").Scan(&sequence, &usersSequence); err != nil {
+			t.Fatal(err)
+		}
+		if sequence != wantSequence || usersSequence != wantUsersSequence {
+			t.Fatalf("sequence = %d, users_sequence = %d; want %d, %d", sequence, usersSequence, wantSequence, wantUsersSequence)
+		}
+	}
+	check(0, 0)
+	if err := s.InitializeAdmin(ctx, "initial-password"); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1)
+	if err := s.InitializeAdmin(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	check(1, 1)
+	if _, err := s.Save(ctx, config.Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "watermark"}, config.Edit{Content: "value", Format: "text"}); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 1)
+	user, err := s.CreateUser(ctx, "reader", "initial-password", storage.UserInput{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(3, 3)
+	if err := s.ResetPassword(ctx, user.ID, user.Revision+1, "new-password"); !errors.Is(err, config.ErrConflict) {
+		t.Fatalf("reset with stale revision: %v", err)
+	}
+	check(3, 3)
+	if err := s.ResetPassword(ctx, user.ID, user.Revision, "new-password"); err != nil {
+		t.Fatal(err)
+	}
+	check(4, 4)
+	var events int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM change_events").Scan(&events); err != nil || events != 1 {
+		t.Fatalf("change_events count = %d, err = %v; only the config save should emit an event", events, err)
+	}
+}
+
+func TestUserMirrorReadinessGuardsPreexistingUser(t *testing.T) {
+	s := testutil.Store(t)
+	ctx := context.Background()
+	user, err := s.CreateUser(ctx, "reader", "initial-password", storage.UserInput{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DisableManagementWrites()
+	if _, err := s.Authenticate(ctx, user.Username, "initial-password"); err != nil {
+		t.Fatalf("non-opted-in Edge rejected legacy user: %v", err)
+	}
+	s.EnableUserReplication()
+	if _, err := s.User(ctx, user.ID); !errors.Is(err, config.ErrNotFound) {
+		t.Fatalf("opted-in Edge should hide preexisting user until ready: %v", err)
+	}
+	if _, err := s.Authenticate(ctx, user.Username, "initial-password"); !errors.Is(err, storage.ErrUnauthorized) {
+		t.Fatalf("opted-in Edge should reject preexisting credentials until ready: %v", err)
+	}
+}
 
 func TestUsersLifecycleAndConcurrentUpdates(t *testing.T) {
 	s := testutil.Store(t)

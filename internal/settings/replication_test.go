@@ -91,6 +91,54 @@ func TestNATSReplicationTLSSettings(t *testing.T) {
 	}
 }
 
+func TestUserReplicationSettings(t *testing.T) {
+	for _, tc := range []struct {
+		name, role, transport, url, users, tlsRequired, auth string
+		args                                                 []string
+		wantUsers                                            bool
+		wantAuth, wantError                                  string
+	}{
+		{name: "default off", role: "edge", url: "ws://cloud/watch", wantAuth: "optional"},
+		{name: "standalone rejected", role: "standalone", users: "true", wantError: "requires cloud or edge"},
+		{name: "malformed environment", role: "edge", users: "sometimes", wantError: "must be boolean"},
+		{name: "flag overrides malformed environment", role: "edge", users: "sometimes", url: "wss://cloud/watch", args: []string{"--replication-users"}, wantUsers: true, wantAuth: "required"},
+		{name: "flag disables environment", role: "edge", users: "true", url: "ws://cloud/watch", args: []string{"--replication-users=false"}, wantAuth: "optional"},
+		{name: "plaintext websocket rejected", role: "edge", users: "true", url: "ws://cloud/watch", wantError: "wss://"},
+		{name: "plaintext cloud websocket rejected", role: "cloud", users: "true", wantError: "requires HTTPS on the cloud listener"},
+		{name: "cloud HTTPS listener", role: "cloud", users: "true", args: []string{"--https"}, wantUsers: true, wantAuth: "required"},
+		{name: "explicit client auth environment", role: "edge", users: "true", url: "wss://cloud/watch", auth: "optional", wantUsers: true, wantAuth: "optional"},
+		{name: "explicit client auth flag", role: "edge", users: "true", url: "wss://cloud/watch", args: []string{"--client-auth=off"}, wantUsers: true, wantAuth: "off"},
+		{name: "plaintext cloud NATS rejected", role: "cloud", users: "true", transport: "nats", url: "nats://broker", wantError: "verified NATS TLS"},
+		{name: "plaintext edge NATS rejected", role: "edge", users: "true", transport: "nats", url: "nats://broker", wantError: "verified NATS TLS"},
+		{name: "verified NATS by option", role: "cloud", users: "true", transport: "nats", url: "nats://broker", tlsRequired: "true", wantUsers: true, wantAuth: "required"},
+		{name: "verified NATS by scheme", role: "edge", users: "true", transport: "nats", url: "tls://broker", wantUsers: true, wantAuth: "required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := map[string]string{
+				"CONFHUB_DSN":                      "postgres://test/local",
+				"CONFHUB_JWT_SECRET":               "test-jwt-secret-at-least-32-bytes-long",
+				"CONFHUB_REPLICATION_TOKEN":        "test-replication-token-at-least-32-bytes",
+				"CONFHUB_ROLE":                     tc.role,
+				"CONFHUB_REPLICATION_TRANSPORT":    tc.transport,
+				"CONFHUB_REPLICATION_URL":          tc.url,
+				"CONFHUB_REPLICATION_USERS":        tc.users,
+				"CONFHUB_REPLICATION_TLS_REQUIRED": tc.tlsRequired,
+				"CONFHUB_CLIENT_AUTH":              tc.auth,
+			}
+			s, err := settings.Parse(tc.args, func(key string) string { return env[key] })
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want error containing %q, got %v", tc.wantError, err)
+				}
+				return
+			}
+			if err != nil || s.ReplicationUsers != tc.wantUsers || s.ClientAuth != tc.wantAuth {
+				t.Fatalf("replication-users=%t client-auth=%q err=%v; want %t, %q, no error", s.ReplicationUsers, s.ClientAuth, err, tc.wantUsers, tc.wantAuth)
+			}
+		})
+	}
+}
+
 func TestReadOnlyModeIsIndependentFromCloudEdgeRoles(t *testing.T) {
 	env := func(key string) string {
 		return map[string]string{

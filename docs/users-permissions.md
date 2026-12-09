@@ -67,7 +67,9 @@ NATS 不调用 HTTP 登录接口，也不在请求中传用户名、密码或令
 
 客户端读取不提供管理端的 namespace/group/配置列表接口；应用必须知道自己要读取的键，或通过自身配置获得这些键。SDK 的本地磁盘缓存可能保存此前已授权的快照；服务器不可达时会按既有缓存语义离线读取，若这不符合要求，请不要启用 `CacheDir`/`cache_dir`。
 
-边缘模式（`CONFHUB_ROLE=edge`）禁用管理写入，不能在边缘创建普通用户，也不会从云端复制用户表。未显式设置时边缘默认使用 `optional`，以保留既有匿名客户端；如需强制认证，应在边缘预置用户或将认证交给网关，默认 `required` 只适用于 standalone/cloud。NATS 不继承这一可选认证模式：每个 Edge 必须在本地数据库预置映射所用的用户和授权，并按该数据库的用户 UUID 配置映射。
+边缘模式（`CONFHUB_ROLE=edge`）始终禁止管理写入。Cloud 和所有 Edge 同时设置 `CONFHUB_REPLICATION_USERS=true` 后，Cloud 是唯一的账号写入端。Edge 使用云端同步的 UUID、用户名、密码摘要、启停状态、修订和授权做本地认证与授权，不需要预置用户。NATS 仍需在各站点配置证书 ACL 和 `CONFHUB_CLIENT_NATS_ACCOUNTS`，但映射统一指向 Cloud 的用户 UUID。JWT 签名密钥不参与同步，各站点分别签发会话。
+
+启用用户同步时，Edge 的 HTTP/WebSocket 客户端认证默认 `required`；显式 `optional` 或 `off` 仍允许匿名，不能依赖用户权限阻止匿名访问。首次用户快照前 Edge 不接受旧的本地凭据。快照完成后，短暂断连仍按最后同步的权限服务，因此 Cloud 的禁用/撤权须等边缘重新同步（客户端授权还有约 5 秒的进程内缓存），不是全站即时撤销。未启用同步时，Edge 保留原有本地账号及默认 `optional`。安全与升级步骤见 [云边部署](cloud-edge.md#同步云端用户)。
 
 ## 认证及一致性
 
@@ -96,6 +98,6 @@ User 返回 id、username、enabled、system_admin、clients_read、revision、g
 
 ## 数据库升级
 
-完整初始迁移（schema 1）直接创建 users/user_grants 等当前模型的表，不创建旧 admin 表。首次启动使用配置的初始密码创建 admin，重复启动不会覆盖已保存密码。可通过 `confhub migrate` 单独初始化空数据库。
+初始迁移创建 `users` / `user_grants`；schema 2 增加用户同步水位与镜像就绪标记。首次启动使用配置的初始密码创建 admin，重复启动不会覆盖已保存密码；启用用户同步的 Edge 不创建本地 admin。现有 schema 1 数据库先备份，再运行 `confhub migrate`。
 
 此前试用版数据库不提供升级兼容，需使用空数据库重建。PostgreSQL/MySQL 均提供 migrate 文件；集成验证只使用 PostgreSQL。

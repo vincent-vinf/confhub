@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/vincent-vinf/confhub/internal/config"
 	"github.com/vincent-vinf/confhub/internal/replication"
+	"github.com/vincent-vinf/confhub/internal/replication/wire"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -137,6 +139,19 @@ func (s *Store) ApplyMirror(ctx context.Context, lease replication.Lease, batch 
 	if batch.Source == "" || batch.Sequence < 0 || batch.Count < 0 || batch.After < 0 {
 		return config.ErrInvalid
 	}
+	if batch.UserSync != s.userReplication || batch.UserSnapshot && !batch.UserSync || batch.Full && batch.UserSync && !batch.UserSnapshot {
+		return replication.ErrUserSyncMismatch
+	}
+	var users *wire.UserSnapshot
+	if batch.UserSnapshot {
+		reader := bufio.NewReader(input)
+		var err error
+		users, err = readUserSnapshot(reader)
+		if err != nil {
+			return errors.Join(replication.ErrInvalidUserSnapshot, err)
+		}
+		input = reader
+	}
 	file, err := replication.StageRecords(ctx, input, batch.Count, func(r replication.Record) error { return validateRecord(r, batch.Full) })
 	if err != nil {
 		return err
@@ -146,19 +161,22 @@ func (s *Store) ApplyMirror(ctx context.Context, lease replication.Lease, batch 
 	if err != nil {
 		return err
 	}
-	if base.Ready && base.SourceID == batch.Source && base.SourceSequence == batch.Sequence {
+	if s.userReplication && !base.UsersReady && users == nil {
+		return replication.ErrInvalidUserSnapshot
+	}
+	if base.Ready && base.SourceID == batch.Source && base.SourceSequence == batch.Sequence && (!s.userReplication || base.UsersReady) {
 		return nil
 	}
 	if err := checkMirrorBatch(base, batch); err != nil {
 		return err
 	}
 	if batch.Full || base.ActiveGeneration == "" {
-		return s.replaceMirror(ctx, lease, batch, file, base)
+		return s.replaceMirror(ctx, lease, batch, file, base, users)
 	}
-	return s.incrementMirror(ctx, lease, batch, file)
+	return s.incrementMirror(ctx, lease, batch, file, users)
 }
 
-func (s *Store) replaceMirror(ctx context.Context, lease replication.Lease, batch replication.Manifest, file *replication.StagedFile, base mirrorRow) error {
+func (s *Store) replaceMirror(ctx context.Context, lease replication.Lease, batch replication.Manifest, file *replication.StagedFile, base mirrorRow, users *wire.UserSnapshot) error {
 	generation := uuid.NewString()
 	if err := s.db.WithContext(ctx).Create(&mirrorGenerationRow{ID: generation, Owner: lease.Owner, Epoch: lease.Epoch, Staging: true}).Error; err != nil {
 		return err
@@ -267,7 +285,8 @@ func (s *Store) replaceMirror(ctx context.Context, lease replication.Lease, batc
 	if err := tx.Model(&streamRow{}).Where("id = ?", 1).Updates(map[string]any{"sequence": seq + 1, "purged_through": seq + 1}).Error; err != nil {
 		return err
 	}
-	if err := tx.Model(&mirrorRow{}).Where("id = ?", 1).Updates(map[string]any{"active_generation": generation, "source_id": batch.Source, "source_sequence": batch.Sequence, "ready": true, "last_success": now}).Error; err != nil {
+	updates := map[string]any{"active_generation": generation, "source_id": batch.Source, "source_sequence": batch.Sequence, "ready": true, "last_success": now}
+	if err := updateMirror(tx, batch.UserSync, users, updates); err != nil {
 		return err
 	}
 	if err := tx.Commit().Error; err != nil {
@@ -307,7 +326,7 @@ func (s *Store) copyLegacyMirror(ctx context.Context, appendRecord func(replicat
 	return tx.Commit().Error
 }
 
-func (s *Store) incrementMirror(ctx context.Context, lease replication.Lease, batch replication.Manifest, file *replication.StagedFile) error {
+func (s *Store) incrementMirror(ctx context.Context, lease replication.Lease, batch replication.Manifest, file *replication.StagedFile, users *wire.UserSnapshot) error {
 	tx, seq, err := s.beginStreamMutation(ctx)
 	if err != nil {
 		return err
@@ -373,7 +392,8 @@ func (s *Store) incrementMirror(ctx context.Context, lease replication.Lease, ba
 	if err != nil {
 		return err
 	}
-	if err := tx.Model(&mirrorRow{}).Where("id = ?", 1).Updates(map[string]any{"source_id": batch.Source, "source_sequence": batch.Sequence, "ready": true, "last_success": now}).Error; err != nil {
+	updates := map[string]any{"source_id": batch.Source, "source_sequence": batch.Sequence, "ready": true, "last_success": now}
+	if err := updateMirror(tx, batch.UserSync, users, updates); err != nil {
 		return err
 	}
 	return tx.Commit().Error

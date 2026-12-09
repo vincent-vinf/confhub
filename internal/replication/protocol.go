@@ -38,7 +38,7 @@ func send(ctx context.Context, c Conn, f frame) error {
 		Index: int64(f.Index), Data: f.Data, Bytes: f.Bytes, Digest: f.Digest}
 	if f.Manifest != nil {
 		b := f.Manifest
-		m.Manifest = &wire.Manifest{Cursor: cursorProto(b.Cursor), After: b.After, Full: b.Full, Count: int64(b.Count)}
+		m.Manifest = &wire.Manifest{Cursor: cursorProto(b.Cursor), After: b.After, Full: b.Full, Count: int64(b.Count), UserSnapshot: b.UserSnapshot, UserSync: b.UserSync}
 	}
 	data, err := proto.Marshal(m)
 	if err != nil {
@@ -74,7 +74,7 @@ func receive(ctx context.Context, c Conn) (frame, error) {
 		if b.Count < 0 || b.Count > MaxRecords {
 			return frame{}, errors.New("invalid replication record count")
 		}
-		f.Manifest = &Manifest{Cursor: cursorFromProto(b.Cursor), After: b.After, Full: b.Full, Count: int(b.Count)}
+		f.Manifest = &Manifest{Cursor: cursorFromProto(b.Cursor), After: b.After, Full: b.Full, Count: int(b.Count), UserSnapshot: b.UserSnapshot, UserSync: b.UserSync}
 	}
 	return f, nil
 }
@@ -275,11 +275,11 @@ func Follow(ctx context.Context, c Conn, mirror Mirror, lease Lease, observed fu
 		if status.Ready && (f.Cursor.Source != status.Source || f.Cursor.Sequence < status.Sequence) {
 			return ErrSourceChanged
 		}
-		if status.Ready && f.Cursor.Sequence == status.Sequence {
+		if status.Ready && !status.NeedsUsers && f.Cursor.Sequence == status.Sequence {
 			continue
 		}
 		request := frame{Type: wire.FrameType_FRAME_TYPE_FETCH, RequestID: uuid.NewString(), Cursor: status.Cursor}
-		if !status.Ready {
+		if !status.Ready || status.NeedsUsers {
 			request.Cursor = Cursor{}
 		}
 		if err := send(ctx, c, request); err != nil {

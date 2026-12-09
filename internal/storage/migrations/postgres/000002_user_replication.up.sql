@@ -1,0 +1,2 @@
+ALTER TABLE change_stream ADD COLUMN users_sequence BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE replication_mirror ADD COLUMN users_ready BOOLEAN NOT NULL DEFAULT FALSE;

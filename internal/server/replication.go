@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -12,6 +13,12 @@ import (
 )
 
 func (s *Server) replicate(c *gin.Context) {
+	// User replication includes password hashes. Forwarded headers are not
+	// evidence that the connection to this listener is protected.
+	if s.options.ReplicationUsers && c.Request.TLS == nil {
+		c.AbortWithStatus(http.StatusForbidden)
+		return
+	}
 	provided := sha256.Sum256([]byte(c.GetHeader("Authorization")))
 	expected := sha256.Sum256([]byte("Bearer " + s.options.ReplicationToken))
 	if subtle.ConstantTimeCompare(provided[:], expected[:]) != 1 {

@@ -139,9 +139,15 @@ func (w *Worker) runOwned(ctx context.Context, lease Lease, rebuildRequired *boo
 		}
 		w.update(func(s *ConnectionStatus) {
 			s.Connected = false
-			s.Error = "upstream_unavailable"
-			if errors.Is(err, ErrSourceChanged) {
+			switch {
+			case errors.Is(err, ErrSourceChanged):
 				s.Error = "source_changed_rebuild_required"
+			case errors.Is(err, ErrUserSyncMismatch):
+				s.Error = "user_replication_mismatch"
+			case errors.Is(err, ErrInvalidUserSnapshot):
+				s.Error = "invalid_user_snapshot"
+			default:
+				s.Error = "upstream_unavailable"
 			}
 		})
 		if errors.Is(err, ErrSourceChanged) {

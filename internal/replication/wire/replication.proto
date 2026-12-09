@@ -66,11 +66,37 @@ message Cursor {
   int64 sequence = 2;
 }
 
+// A user snapshot is the first delimited record when indicated by the manifest.
+// It is sent only over trusted replication links, never through the client API.
+message UserGrant {
+  string namespace = 1;
+  string group = 2;
+  string access = 3;
+}
+
+message User {
+  string id = 1;
+  string username = 2;
+  string password_hash = 3;
+  bool enabled = 4;
+  bool system_admin = 5;
+  bool clients_read = 6;
+  int64 auth_version = 7;
+  int64 revision = 8;
+  repeated UserGrant grants = 9;
+}
+
+message UserSnapshot {
+  repeated User users = 1;
+}
+
 message Manifest {
   Cursor cursor = 1;
   int64 after = 2;
   bool full = 3;
   int64 count = 4;
+  bool user_snapshot = 5;
+  bool user_sync = 6;
 }
 
 enum FrameType {

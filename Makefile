@@ -8,7 +8,7 @@ IMAGE_TAG ?= dev
 SDK_PYTHON ?= sdk/python/.venv/bin/python
 
 # Generated files are checked in; normal builds do not require protoc.
-# protoc 36.2 and protoc-gen-go v1.36.9 reproduce the current output.
+# protoc 3.21.12 and protoc-gen-go v1.36.9 reproduce the current output.
 proto-generate:
 	protoc --go_out=. --go_opt=module=github.com/vincent-vinf/confhub internal/replication/wire/replication.proto
 

@@ -118,6 +118,9 @@ func readUser(tx *gorm.DB, id string, lock bool) (User, error) {
 	return u, nil
 }
 func (s *Store) User(ctx context.Context, id string) (User, error) {
+	if err := s.requireUserMirror(ctx); err != nil {
+		return User{}, err
+	}
 	var u User
 	readOnly := s.readOnly.Load()
 	opts := &sql.TxOptions{}
@@ -172,6 +175,16 @@ func replaceGrants(tx *gorm.DB, id string, grants []Grant) error {
 	}
 	return tx.Create(&rows).Error
 }
+
+// commitUserMutation advances the user watermark without emitting a config event.
+func commitUserMutation(tx *gorm.DB, sequence int64) error {
+	next := sequence + 1
+	if err := tx.Model(&streamRow{}).Where("id = ?", 1).Updates(map[string]any{"sequence": next, "users_sequence": next}).Error; err != nil {
+		return err
+	}
+	return tx.Commit().Error
+}
+
 func (s *Store) CreateUser(ctx context.Context, username, password string, input UserInput) (User, error) {
 	if !usernamePattern.MatchString(username) {
 		return User{}, fmt.Errorf("%w: username must contain 1–64 ASCII letters, numbers, _, . or -", config.ErrInvalid)
@@ -187,7 +200,7 @@ func (s *Store) CreateUser(ctx context.Context, username, password string, input
 		return User{}, err
 	}
 	row := userRow{ID: uuid.NewString(), Username: username, PasswordHash: string(hash), Enabled: input.Enabled, SystemAdmin: input.SystemAdmin, ClientsRead: input.ClientsRead, AuthVersion: 1, Revision: 1}
-	tx, _, err := s.beginMutation(ctx)
+	tx, sequence, err := s.beginMutation(ctx)
 	if err != nil {
 		return User{}, err
 	}
@@ -202,13 +215,13 @@ func (s *Store) CreateUser(ctx context.Context, username, password string, input
 	if err != nil {
 		return User{}, err
 	}
-	return u, tx.Commit().Error
+	return u, commitUserMutation(tx, sequence)
 }
 func (s *Store) UpdateUser(ctx context.Context, id string, revision int64, input UserInput) (User, error) {
 	if err := validateUserInput(input); err != nil {
 		return User{}, err
 	}
-	tx, _, err := s.beginMutation(ctx)
+	tx, sequence, err := s.beginMutation(ctx)
 	if err != nil {
 		return User{}, err
 	}
@@ -237,10 +250,10 @@ func (s *Store) UpdateUser(ctx context.Context, id string, revision int64, input
 	if err != nil {
 		return User{}, err
 	}
-	return u, tx.Commit().Error
+	return u, commitUserMutation(tx, sequence)
 }
 func (s *Store) DeleteUser(ctx context.Context, id string, revision int64) error {
-	tx, _, err := s.beginMutation(ctx)
+	tx, sequence, err := s.beginMutation(ctx)
 	if err != nil {
 		return err
 	}
@@ -258,7 +271,7 @@ func (s *Store) DeleteUser(ctx context.Context, id string, revision int64) error
 	if err = tx.Where("id = ?", id).Delete(&userRow{}).Error; err != nil {
 		return err
 	}
-	return tx.Commit().Error
+	return commitUserMutation(tx, sequence)
 }
 func (s *Store) ResetPassword(ctx context.Context, id string, revision int64, password string) error {
 	if err := s.writable(); err != nil {
@@ -271,17 +284,28 @@ func (s *Store) ResetPassword(ctx context.Context, id string, revision int64, pa
 	if err != nil {
 		return err
 	}
-	result := s.db.WithContext(ctx).Model(&userRow{}).Where("id = ? AND revision = ?", id, revision).Updates(map[string]any{"password_hash": string(hash), "auth_version": gorm.Expr("auth_version + 1"), "revision": gorm.Expr("revision + 1")})
+	tx, sequence, err := s.beginMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result := tx.Model(&userRow{}).Where("id = ? AND revision = ?", id, revision).Updates(map[string]any{"password_hash": string(hash), "auth_version": gorm.Expr("auth_version + 1"), "revision": gorm.Expr("revision + 1")})
 	if result.Error != nil {
 		return result.Error
 	}
 	if result.RowsAffected != 1 {
 		return config.ErrConflict
 	}
-	return nil
+	return commitUserMutation(tx, sequence)
 }
 
 func (s *Store) Authenticate(ctx context.Context, username, password string) (User, error) {
+	if err := s.requireUserMirror(ctx); err != nil {
+		if errors.Is(err, config.ErrNotFound) {
+			return User{}, ErrUnauthorized
+		}
+		return User{}, err
+	}
 	var row userRow
 	err := s.db.WithContext(ctx).Take(&row, "username = ?", username).Error
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {

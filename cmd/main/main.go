@@ -67,12 +67,15 @@ func run() error {
 		return err
 	}
 	defer store.Close()
+	if options.ReplicationUsers {
+		store.EnableUserReplication()
+	}
 	if options.ReadOnly {
 		store.DisableWrites()
 		if err = store.CheckSchema(bootstrapCtx); err != nil {
 			return err
 		}
-	} else {
+	} else if options.Role != "edge" || !options.ReplicationUsers {
 		if err = store.InitializeAdmin(bootstrapCtx, options.AdminPassword); err != nil {
 			return err
 		}
@@ -96,7 +99,7 @@ func run() error {
 		worker = replication.NewWorker(store, dial, options.ReplicationLease, options.ReplicationStandbyInterval)
 	}
 	hub := syncer.New(source, syncer.Options{PollInterval: options.PollInterval, FailureTimeout: options.SyncFailureTimeout, CacheBytes: options.CacheBytes})
-	serverOptions := server.Options{JWTSecret: options.JWTSecret, JWTExpiry: options.JWTExpiry, CookieSecure: options.CookieSecure || consoleTLS != nil, StaticDir: options.StaticDir, ReadOnly: options.ReadOnly, Edge: options.Role == "edge", Context: ctx, ReplicationWorker: worker, ReplicationPublisher: publisher, DisableClientHTTP: !options.ClientHTTP, ClientAuth: options.ClientAuth, ClientTokenExpiry: options.ClientTokenExpiry}
+	serverOptions := server.Options{JWTSecret: options.JWTSecret, JWTExpiry: options.JWTExpiry, CookieSecure: options.CookieSecure || consoleTLS != nil, StaticDir: options.StaticDir, ReadOnly: options.ReadOnly, Edge: options.Role == "edge", Context: ctx, ReplicationWorker: worker, ReplicationPublisher: publisher, ReplicationUsers: options.ReplicationUsers, DisableClientHTTP: !options.ClientHTTP, ClientAuth: options.ClientAuth, ClientTokenExpiry: options.ClientTokenExpiry}
 	if clientNATS != nil {
 		serverOptions.ClientNATSReady = clientNATS.Ready
 	}

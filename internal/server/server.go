@@ -3,6 +3,8 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io"
@@ -24,6 +26,7 @@ type Options struct {
 	StaticDir            string
 	Edge                 bool
 	ReplicationToken     string
+	ReplicationUsers     bool
 	Context              context.Context
 	ReplicationWorker    *replication.Worker
 	ReplicationPublisher *replication.Publisher
@@ -45,21 +48,31 @@ type Server struct {
 }
 
 func New(store *storage.Store, hub *syncer.Hub, options Options) (*Server, error) {
-	if options.ReadOnly && (options.Edge || options.ReplicationToken != "" || options.ReplicationPublisher != nil || options.ReplicationWorker != nil) {
+	if options.ReadOnly && (options.Edge || options.ReplicationUsers || options.ReplicationToken != "" || options.ReplicationPublisher != nil || options.ReplicationWorker != nil) {
 		return nil, errors.New("read-only mode cannot run cloud-edge replication")
 	}
 	if len(options.JWTSecret) < 32 || options.JWTExpiry <= 0 {
 		return nil, errors.New("JWT secret must contain at least 32 bytes and expiry must be positive")
 	}
 	switch options.ClientAuth {
-	case "", ClientAuthOff:
+	case "":
 		options.ClientAuth = ClientAuthOff
-	case ClientAuthOptional, ClientAuthRequired:
+		if options.Edge && options.ReplicationUsers {
+			options.ClientAuth = ClientAuthRequired
+		}
+	case ClientAuthOff, ClientAuthOptional, ClientAuthRequired:
 	default:
 		return nil, errors.New("client auth must be off, optional or required")
 	}
 	if options.Edge {
 		store.DisableManagementWrites()
+		if options.ReplicationUsers {
+			// A token issued against a pre-existing local account must not
+			// survive activation, even if its UUID and auth version match.
+			mac := hmac.New(sha256.New, []byte(options.JWTSecret))
+			mac.Write([]byte("confhub:edge-cloud-users:v1"))
+			options.JWTSecret = string(mac.Sum(nil))
+		}
 	}
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()

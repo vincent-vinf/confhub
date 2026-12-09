@@ -19,7 +19,7 @@ func edgeReadRequest(c *gin.Context) bool {
 		return false
 	}
 	switch c.FullPath() {
-	case "/api/admin/login", "/api/admin/logout", "/api/admin/namespaces/:namespace/groups/:group/configs/:name/simulate":
+	case "/api/admin/login", "/api/admin/logout", "/api/client/login", "/api/admin/namespaces/:namespace/groups/:group/configs/:name/simulate":
 		return true
 	}
 	return false

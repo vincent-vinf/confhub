@@ -26,6 +26,7 @@ type mirrorRow struct {
 	SourceID         string
 	SourceSequence   int64
 	Ready            bool
+	UsersReady       bool
 	RebuildRequired  bool
 	LastSuccess      int64
 	Owner            string
@@ -86,6 +87,13 @@ func (s *Store) Export(ctx context.Context, after replication.Cursor, out io.Wri
 		}
 		batch.Full = len(keys) > 1000
 	}
+	batch.UserSync = s.userReplication
+	batch.UserSnapshot = batch.UserSync && (batch.Full || stream.UsersSequence > after.Sequence)
+	if batch.UserSnapshot {
+		if err := exportUsers(tx, out); err != nil {
+			return batch, err
+		}
+	}
 	enc := replication.NewRecordEncoder(out)
 	write := func(k config.Key) error {
 		state, err := s.load(ctx, tx, k)
@@ -131,7 +139,7 @@ func (s *Store) Export(ctx context.Context, after replication.Cursor, out io.Wri
 func (s *Store) MirrorStatus(ctx context.Context) (replication.Status, error) {
 	var row mirrorRow
 	err := s.db.WithContext(ctx).Take(&row, 1).Error
-	status := replication.Status{Cursor: replication.Cursor{Source: row.SourceID, Sequence: row.SourceSequence}, Ready: row.Ready, RebuildRequired: row.RebuildRequired, Owner: row.Owner}
+	status := replication.Status{Cursor: replication.Cursor{Source: row.SourceID, Sequence: row.SourceSequence}, Ready: row.Ready, NeedsUsers: s.userReplication && !row.UsersReady, RebuildRequired: row.RebuildRequired, Owner: row.Owner}
 	if row.LastSuccess > 0 {
 		status.LastSuccess = time.UnixMicro(row.LastSuccess).UTC()
 	}
@@ -253,7 +261,7 @@ func (s MirrorSource) Changes(ctx context.Context, after int64, limit int) (conf
 	if err != nil {
 		return config.Changes{}, err
 	}
-	if !status.Ready {
+	if !status.Ready || status.NeedsUsers {
 		return config.Changes{}, replication.ErrUninitialized
 	}
 	return s.Store.Changes(ctx, after, limit)

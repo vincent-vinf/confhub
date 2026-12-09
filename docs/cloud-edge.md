@@ -1,6 +1,14 @@
 # 云边配置同步
 
-云端 ConfHub 管理配置，边缘 ConfHub 使用自己的 PostgreSQL/MySQL 镜像提供 HTTP GET 和 WebSocket。同步全部当前主配置、beta 与有序灰度规则；规则在边缘按原客户端 tags 匹配。云端的主版本历史、管理账号和审计不向边缘复制。边缘提供需要本地用户名/密码登录的只读控制台，可查看已同步的配置、beta、灰度规则、本地在线客户端及同步状态；管理员账号和 JWT 密钥在边缘独立配置，不从云端同步，断云时仍可登录。边缘必须设置 `CONFHUB_JWT_SECRET`，首次初始化通过 `CONFHUB_ADMIN_PASSWORD` 创建本地 admin，后续启动不会覆盖已有密码。同一边缘共享数据库的实例应使用相同 JWT 密钥。edge 模式禁止配置、规则、组织及账号管理写入；登录、退出和不修改配置的标签试算仍可调用，其他 HTTP 写请求返回 403，存储层也拒绝管理写入。上游镜像导入、连接状态、登录审计和内部清理继续工作。
+云端 ConfHub 管理配置，边缘 ConfHub 使用自己的 PostgreSQL/MySQL 镜像提供读取。同步全部当前主配置、beta 与有序灰度规则；规则在边缘按原客户端 tags 匹配。云端主版本历史和审计不复制。[同步云端用户](#同步云端用户) 可让边缘控制台和客户端直接使用云端账号；未启用时，边缘使用 `CONFHUB_ADMIN_PASSWORD` 初始化本地 admin。边缘必须设置独立的 `CONFHUB_JWT_SECRET`；同一站点共享数据库的实例应使用相同的密钥。Edge 禁止配置、规则、组织及账号管理写入，仍提供只读控制台和本地客户端、镜像、审计信息。
+
+## 同步云端用户
+
+1. 在 Cloud 和每个 Edge 备份数据库，使用新版本 `confhub migrate` 将 `schema 1` 升到 `schema 2`。云端和边缘都更新后，一起启用 `CONFHUB_REPLICATION_USERS=true`（默认关闭，保留未加密的既有部署）。
+2. 复制链路必须加密。WebSocket 使用 Cloud 的 HTTPS 监听器和 Edge 的 `wss://` URL（不能在代理上终止 TLS 后以明文转发此接口）。NATS 两端使用验证 TLS 的 broker 地址（`tls://` 或 `CONFHUB_REPLICATION_TLS_REQUIRED=true`），并限制复制 subject 与会话回复 inbox 的访问。NATS broker 是受信任的中间方；如果部署了多个 broker，LEAF 等所有 broker 间链路也必须用 mTLS，不要向不受控站点开放复制通道。
+3. 首个完整快照以 Cloud 用户为准，**替换 Edge 原有用户及授权（包括本地 admin）**。之后创建、修改权限、启用/禁用、改密和删除均在 Cloud 操作，由相同的复制游标驱动；用户表和对应游标一并提交。仅传输密码的 bcrypt 摘要，不同步 JWT 密钥、令牌、审计或 NATS 证书/subject ACL。现有 NATS App 映射如引用旧 Edge UUID，需改为 Cloud 用户 UUID。开启同步后，原有 Edge 会话需要重新登录。
+
+首次同步前 Edge 不接受旧本地账号；首次完成后，断云时仍使用最后同步的用户和配置。Cloud 的撤销在 Edge 应用新快照及本地鉴权缓存到期后生效；仅有 LEAF 链路连接并不代表撤销已传播。可检查 Edge `/api/edge/status` 的镜像游标与连接状态；没有初始用户快照时 `mirror.needs_users` 为 `true`。要求撤销即时生效的部署，不能让落后或离线的 Edge 继续对外提供读取。用户快照目前受 16 MiB 单记录上限约束；超限会导致携带用户快照的复制批次失败。大规模账号与授权数据不宜在未验证容量前启用。
 
 ## 同步与通信
 
@@ -92,7 +100,7 @@ docker compose --env-file .env.cloud-edge -f deploy/cloud/compose.yaml --profile
 docker compose --env-file .env.cloud-edge -f deploy/edge/compose.yaml up -d
 ```
 
-云端控制台默认 `http://127.0.0.1:18080`，第二个云端实例 18081；边缘只读控制台及客户端地址为 18090、18091，使用各自本地 admin 登录。演示模板共用环境变量文件中的初始密码和 JWT 密钥，实际部署可分别指定云端与边缘环境文件。模板端口只绑定本机，实际跨机器部署应调整端口/代理、TLS 和 `CONFHUB_EDGE_REPLICATION_URL`；示例 external network 只用于同一 Docker 主机的云边演示，跨机器不要求共享 Docker 网络。
+云端控制台默认 `http://127.0.0.1:18080`，第二个云端实例 18081；边缘只读控制台及客户端地址为 18090、18091，使用各自本地 admin 登录。演示模板可共用一个环境变量文件，但签名密钥必须独立生成：Cloud 模板读取 `CONFHUB_JWT_SECRET`，Edge 模板读取 `CONFHUB_EDGE_JWT_SECRET`（传入容器时命名为 `CONFHUB_JWT_SECRET`）。生产应为每个 Edge 站点使用独立密钥及环境文件，避免将云端签名密钥分发到边缘。模板端口只绑定本机，实际跨机器部署应调整端口/代理、TLS 和 `CONFHUB_EDGE_REPLICATION_URL`；示例 external network 只用于同一 Docker 主机的云边演示，跨机器不要求共享 Docker 网络。
 
 改用 NATS 时在示例环境中设置：
 
@@ -102,7 +110,7 @@ CONFHUB_CLOUD_REPLICATION_URL=nats://confhub:REPLACE_NATS_PASSWORD@confhub-nats:
 CONFHUB_EDGE_REPLICATION_URL=nats://confhub:REPLACE_NATS_PASSWORD@confhub-nats:4222
 ```
 
-启动云端时再加 `--profile nats`。完整初始迁移（schema 1）直接创建云边复制所需表、分代镜像及重建保护字段。云端和边缘均需使用空数据库初始化，不提供此前试用版数据库的升级兼容。云端和边缘须协调升级至 v2，旧 JSON v1 不能继续同步；普通业务 SDK 无需升级协议。同步 token 通过环境变量传入，不放在 URL 查询参数中。
+启动云端时再加 `--profile nats`。空数据库可自动初始化，已有 schema 1 请先备份并执行 `confhub migrate`。云端和边缘须使用 protobuf v2，旧 JSON v1 不能继续同步；启用用户同步时两端都须升级到支持该扩展的版本，普通业务 SDK 无需升级协议。同步 token 通过环境变量传入，不放在 URL 查询参数中。
 
 ## 测试入口
 
