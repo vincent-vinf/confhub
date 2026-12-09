@@ -13,7 +13,8 @@ import (
 // explicitly anonymous deployments keep using the legacy unauthenticated path.
 func (r *runner) clientLogin() {
 	r.clientPassword = testPassword()
-	r.clientUser = r.createUser("reader", r.clientPassword, []grant{{Namespace: r.namespace, Access: "read"}})
+	// The permissions scenario owns a separate reader whose grants it changes.
+	r.clientUser = r.createUser("sdk-reader", r.clientPassword, []grant{{Namespace: r.namespace, Access: "read"}})
 	raw, err := json.Marshal(object{"username": r.clientUser.Username, "password": r.clientPassword})
 	must(err)
 	response, err := r.httpClient().Post(r.addresses[0]+"/api/client/login", "application/json", bytes.NewReader(raw))
