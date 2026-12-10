@@ -30,7 +30,8 @@ var (
 )
 
 // NATSOptions configures verified mutual TLS and polling for the NATS transport.
-// CAFile, CertFile and KeyFile name PEM files; App is required.
+// App is required. CAFile, CertFile and KeyFile name PEM files and are consumed
+// only by ConnectNATS; New borrows an existing connection and never dials.
 type NATSOptions struct {
 	CAFile, CertFile, KeyFile string
 	// App identifies the trust group and determines the reply inbox prefix.
@@ -90,21 +91,51 @@ func (d *natsDialer) Dial(network, address string) (net.Conn, error) {
 	return d.netDialer.DialContext(d.ctx, network, address)
 }
 
-func connectNATS(ctx context.Context, addresses []string, timeout time.Duration, options NATSOptions) (*natsTransport, error) {
+// normalizeNATSOptions validates the transport-independent NATS settings and
+// applies defaults. ConnectNATS and New share it, so a borrowed connection is
+// held to the same subject and interval rules as a freshly dialed one.
+func normalizeNATSOptions(options NATSOptions) (NATSOptions, error) {
 	if !natsAppPattern.MatchString(options.App) {
-		return nil, fmt.Errorf("confhub: NATS app must be 1 to 64 letters, digits, underscores or hyphens")
+		return NATSOptions{}, fmt.Errorf("confhub: NATS app must be 1 to 64 letters, digits, underscores or hyphens")
 	}
 	if options.Subject == "" {
 		options.Subject = defaultNATSSubject
 	}
 	if !literalNATSSubject(options.Subject) {
-		return nil, fmt.Errorf("confhub: NATS subject must be at most %d bytes, use literal tokens (letters, digits, _ or -), and not start with _INBOX.", maxNATSSubjectBytes)
+		return NATSOptions{}, fmt.Errorf("confhub: NATS subject must be at most %d bytes, use literal tokens (letters, digits, _ or -), and not start with _INBOX.", maxNATSSubjectBytes)
 	}
 	if options.PollInterval == 0 {
 		options.PollInterval = 2 * time.Second
 	}
 	if options.PollInterval < 100*time.Millisecond {
-		return nil, fmt.Errorf("confhub: NATS poll interval must be at least 100ms")
+		return NATSOptions{}, fmt.Errorf("confhub: NATS poll interval must be at least 100ms")
+	}
+	return options, nil
+}
+
+// natsInboxPrefix is the only reply prefix the broker-side responder accepts
+// for an app, so every connection used with New must carry it.
+func natsInboxPrefix(app string) string { return "_INBOX.confhub." + app }
+
+// ConnectNATS dials the brokers with verified mutual TLS and the per-app reply
+// inbox. The caller owns the returned connection and must share it: one
+// connection per App, handed to New through Options.Conn. ConfHub never dials
+// on its own, so a process decides how many connections it needs.
+func ConnectNATS(ctx context.Context, addresses []string, timeout time.Duration, options NATSOptions) (*nats.Conn, error) {
+	options, err := normalizeNATSOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	if len(addresses) == 0 {
+		return nil, fmt.Errorf("confhub: at least one NATS address is required")
+	}
+	normalized := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		value, err := natsAddress(address)
+		if err != nil {
+			return nil, err
+		}
+		normalized = append(normalized, value)
 	}
 	if options.CAFile == "" || options.CertFile == "" || options.KeyFile == "" {
 		return nil, fmt.Errorf("confhub: NATS requires CAFile, CertFile and KeyFile")
@@ -123,21 +154,44 @@ func connectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{cert}}
 	dialer := &natsDialer{ctx: ctx, allowed: make(map[string]bool), netDialer: net.Dialer{Timeout: timeout}}
-	for _, address := range addresses {
+	for _, address := range normalized {
 		u, _ := url.Parse(address)
 		dialer.allowed[u.Host] = true
 	}
-	inboxPrefix := "_INBOX.confhub." + options.App
-	conn, err := nats.Connect(strings.Join(addresses, ","), nats.Secure(tlsConfig),
+	conn, err := nats.Connect(strings.Join(normalized, ","), nats.Secure(tlsConfig),
 		nats.SetCustomDialer(dialer), nats.SkipHostLookup(), nats.Timeout(timeout),
 		nats.MaxReconnects(-1), nats.RetryOnFailedConnect(true), nats.ReconnectBufSize(-1),
-		nats.CustomInboxPrefix(inboxPrefix))
+		nats.CustomInboxPrefix(natsInboxPrefix(options.App)), nats.Name("confhub."+options.App))
 	if err != nil {
 		return nil, fmt.Errorf("confhub: connect NATS: %w", err)
 	}
+	return conn, nil
+}
+
+// newNATSTransport wraps a caller-owned connection. It never dials and never
+// closes: the owner decides the lifetime and ConfHub only borrows.
+func newNATSTransport(conn *nats.Conn, options NATSOptions) (*natsTransport, error) {
+	if conn == nil {
+		return nil, fmt.Errorf("confhub: NATS transport requires Options.Conn")
+	}
+	if conn.IsClosed() {
+		return nil, fmt.Errorf("confhub: NATS connection is closed")
+	}
+	options, err := normalizeNATSOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	inboxPrefix := natsInboxPrefix(options.App)
+	if conn.Opts.InboxPrefix != inboxPrefix {
+		return nil, fmt.Errorf("confhub: NATS connection inbox prefix must be %q; connect with ConnectNATS or nats.CustomInboxPrefix", inboxPrefix)
+	}
+	var fingerprint string
+	if tlsOptions := conn.Opts.TLSConfig; tlsOptions != nil && len(tlsOptions.Certificates) > 0 && len(tlsOptions.Certificates[0].Certificate) > 0 {
+		fingerprint = digest(tlsOptions.Certificates[0].Certificate[0])
+	}
 	return &natsTransport{
 		conn: conn, inboxPrefix: inboxPrefix, subject: options.Subject + "." + options.App,
-		certFingerprint: digest(cert.Certificate[0]), pollInterval: options.PollInterval,
+		certFingerprint: fingerprint, pollInterval: options.PollInterval,
 	}, nil
 }
 

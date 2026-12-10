@@ -22,23 +22,37 @@ client, err := confhub.New(confhub.Options{
 
 ## 可选 NATS 传输
 
+> 兼容性：从 `sdk/go/v1.2.0` 起，SDK 不再自己建立 NATS 连接。原先通过
+> `NATSOptions.CAFile/CertFile/KeyFile` 让 `New` 拨号的用法会直接报错，需要改用
+> `ConnectNATS` 建连并传入 `Options.Conn`。HTTP/WebSocket 用法不受影响。
+
 默认仍使用 HTTP 读取、WebSocket 订阅。设置 `Options.NATS` 后，`Addresses`
-必须是显式 `tls://` NATS broker URL（不接受 URL 用户名或密码），不会回退到 HTTP 或 WebSocket：
+必须是显式 `tls://` NATS broker URL（不接受 URL 用户名或密码），不会回退到 HTTP 或 WebSocket。
+SDK 自己不开连接：先用 `ConnectNATS` 建一条，再通过 `Options.Conn` 借给每个客户端：
 
 ```go
+conn, err := confhub.ConnectNATS(ctx, []string{"tls://broker.example.com:4222"}, 2*time.Second, confhub.NATSOptions{
+    CAFile:       "/etc/confhub/ca.pem",
+    CertFile:     "/etc/confhub/client.pem",
+    KeyFile:      "/etc/confhub/client-key.pem",
+    App:          "billing",
+    PollInterval: 2 * time.Second,
+})
+if err != nil {
+    return err
+}
+defer conn.Close() // 连接归调用方所有，SDK 只借用、不会关闭
+
 client, err := confhub.New(confhub.Options{
     Addresses: []string{"tls://broker.example.com:4222"},
-    NATS: &confhub.NATSOptions{
-        CAFile:       "/etc/confhub/ca.pem",
-        CertFile:     "/etc/confhub/client.pem",
-        KeyFile:      "/etc/confhub/client-key.pem",
-        App:          "billing",
-        PollInterval: 2 * time.Second,
-    },
+    NATS:      &confhub.NATSOptions{App: "billing"},
+    Conn:      conn,
 })
 ```
 
-三份 PEM 文件均为必填；SDK 使用提供的私有 CA 验证 broker 的证书和主机名，要求 TLS 1.2 或以上，不使用系统根证书或关闭验证。连接失败时后台重连，只拨号到显式配置的 broker。请按常规调用 `Close(ctx)` 结束连接和订阅。
+一个进程每个 `App` 只应有一条连接：多个客户端（配置读取、watch、各子系统）共享同一条连接，`Close(ctx)` 只取消该客户端的订阅和轮询，不会关闭连接。`App` 相同即可共享；不同 `App` 需要不同连接，因为 inbox 前缀 `_INBOX.confhub.<App>` 是连接级的。
+
+三份 PEM 文件由 `ConnectNATS` 消费，均为必填；SDK 使用提供的私有 CA 验证 broker 的证书和主机名，要求 TLS 1.2 或以上，不使用系统根证书或关闭验证。连接失败时后台重连，只拨号到显式配置的 broker。请按常规调用 `Close(ctx)` 结束该客户端的订阅；连接本身由调用方 `Close()`。
 
 必填的 `App` 取代 `InboxPrefix`，表示配置互信组。SDK 从 `billing` 派生 `confhub.client.v1.get.billing` 和 `_INBOX.confhub.billing`；Broker 必须通过 `verify_and_map` 限制应用只发布自己的请求并订阅 `_INBOX.confhub.billing.>`（原生客户端可追加一级或两级后缀）。同组副本可以共用证书和 App 且彼此互信；不同组必须用独立证书与私钥。可选 `NATSOptions.Subject` 仍是请求前缀；须与服务端和 Broker ACL 一致。
 

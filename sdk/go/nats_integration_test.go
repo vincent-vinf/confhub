@@ -22,22 +22,30 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	options := brokerIntegrationNATSOptions()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	responder, err := connectNATS(ctx, []string{address}, time.Second, options)
-	if err != nil {
-		t.Fatal(err)
+	// The SDK never dials: the test owns every connection and shares it.
+	connect := func() *nats.Conn {
+		t.Helper()
+		conn, err := ConnectNATS(ctx, []string{address}, time.Second, options)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(conn.Close)
+		if !conn.IsConnected() {
+			t.Fatalf("test connection failed to connect: %v", conn.LastError())
+		}
+		return conn
 	}
-	defer responder.conn.Close()
-	if !responder.conn.IsConnected() {
-		t.Fatalf("test responder failed to connect: %v", responder.conn.LastError())
-	}
-	limit := responder.conn.MaxPayload()
+	responder := connect()
+	limit := responder.MaxPayload()
 	if limit < 64<<10 {
 		t.Fatalf("broker max_payload=%d; need at least 64 KiB for the full-reply check", limit)
 	}
 	clientOptions := Options{Addresses: []string{address}, Tags: map[string]string{"env": "test"}, NATS: &options, CacheDir: t.TempDir()}
 	newClient := func() *Client {
 		t.Helper()
-		c, err := New(clientOptions)
+		options := clientOptions
+		options.Conn = connect()
+		c, err := New(options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -79,7 +87,7 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	inboxPrefix := "_INBOX.confhub." + options.App + "."
 	var requests atomic.Int64
 	requestSeen := make(chan struct{}, 1)
-	requestSub, err := responder.conn.Subscribe(subject, func(msg *nats.Msg) {
+	requestSub, err := responder.Subscribe(subject, func(msg *nats.Msg) {
 		requests.Add(1)
 		select {
 		case requestSeen <- struct{}{}:
@@ -103,7 +111,7 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := responder.conn.FlushWithContext(ctx); err != nil {
+	if err := responder.FlushWithContext(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if value, err := c.Get(ctx, key); err != nil || value.Content != content || value.Source != Online {
@@ -233,7 +241,7 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	if err := requestSub.Unsubscribe(); err != nil {
 		t.Fatal(err)
 	}
-	if err := responder.conn.FlushWithContext(ctx); err != nil {
+	if err := responder.FlushWithContext(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if value, err := c.Get(ctx, key); !errors.Is(err, ErrNotFound) || !value.Deleted {
@@ -256,13 +264,17 @@ func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 	options := brokerIntegrationNATSOptions()
 	connect := func() *natsTransport {
 		t.Helper()
-		transport, err := connectNATS(ctx, []string{address}, time.Second, options)
+		conn, err := ConnectNATS(ctx, []string{address}, time.Second, options)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(transport.conn.Close)
-		if !transport.conn.IsConnected() {
-			t.Fatalf("test connection failed: %v", transport.conn.LastError())
+		t.Cleanup(conn.Close)
+		if !conn.IsConnected() {
+			t.Fatalf("test connection failed: %v", conn.LastError())
+		}
+		transport, err := newNATSTransport(conn, options)
+		if err != nil {
+			t.Fatal(err)
 		}
 		return transport
 	}
@@ -317,4 +329,83 @@ func brokerIntegrationTags(t *testing.T, key Key, requestBytes int) string {
 		t.Fatal(err)
 	}
 	return tags[:len(tags)-2] + strings.Repeat("x", requestBytes-len(raw)) + tags[len(tags)-2:]
+}
+
+// One connection per process: every client borrows it, and closing a client
+// must leave the connection usable for the rest of the process.
+func TestNATSBorrowedConnectionIsSharedAndOutlivesClients(t *testing.T) {
+	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
+	if address == "" {
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{CA,CERT,KEY} for a dedicated mTLS broker")
+	}
+	options := brokerIntegrationNATSOptions()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := ConnectNATS(ctx, []string{address}, time.Second, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if got, want := conn.Opts.Name, "confhub."+options.App; got != want {
+		t.Fatalf("connection name = %q, want %q", got, want)
+	}
+	if got, want := conn.Opts.InboxPrefix, natsInboxPrefix(options.App); got != want {
+		t.Fatalf("inbox prefix = %q, want %q", got, want)
+	}
+
+	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "shared"}
+	if _, err := conn.Subscribe(options.Subject+"."+options.App, func(msg *nats.Msg) {
+		snapshot := Snapshot{Key: key, ID: "id", Sequence: 1, Revision: 1, Version: 1, Content: "shared", Format: "text"}
+		raw, err := json.Marshal(struct {
+			Status   string    `json:"status"`
+			Snapshot *Snapshot `json:"snapshot,omitempty"`
+		}{"ok", &snapshot})
+		if err != nil {
+			t.Errorf("marshal reply: %v", err)
+			return
+		}
+		if err := msg.Respond(raw); err != nil {
+			t.Errorf("publish response: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.FlushWithContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		client, err := New(Options{Addresses: []string{address}, NATS: &options, Conn: conn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := client.Get(ctx, key)
+		if err != nil || value.Content != "shared" {
+			t.Fatalf("client %d: value=%q error=%v", i, value.Content, err)
+		}
+		closeCtx, finish := context.WithTimeout(context.Background(), 2*time.Second)
+		err = client.Close(closeCtx)
+		finish()
+		if err != nil {
+			t.Fatalf("client %d close: %v", i, err)
+		}
+		if conn.IsClosed() {
+			t.Fatalf("closing client %d closed the borrowed connection", i)
+		}
+	}
+
+	// The connection still serves the process after every client shut down.
+	value, err := newBorrowedTransport(t, conn, options).get(ctx, key, `{}`)
+	if err != nil || value.Content != "shared" {
+		t.Fatalf("borrowed connection unusable after clients closed: value=%q error=%v", value.Content, err)
+	}
+}
+
+func newBorrowedTransport(t *testing.T, conn *nats.Conn, options NATSOptions) *natsTransport {
+	t.Helper()
+	transport, err := newNATSTransport(conn, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return transport
 }

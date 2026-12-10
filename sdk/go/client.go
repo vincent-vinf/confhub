@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/nats-io/nats.go"
 )
 
 type Options struct {
@@ -29,8 +30,15 @@ type Options struct {
 	Password string
 	// CacheDir enables private, atomic disk snapshots. Empty disables persistence.
 	CacheDir string
-	// NATS selects NATS instead of HTTP and WebSocket. Addresses must then be tls:// broker URLs.
+	// NATS selects NATS instead of HTTP and WebSocket. It only describes the
+	// transport settings (app, subject, poll interval); the connection itself is
+	// borrowed through Conn.
 	NATS *NATSOptions
+	// Conn is a caller-owned NATS connection created with ConnectNATS (or any
+	// connection whose inbox prefix is _INBOX.confhub.<App>). The client never
+	// dials and never closes it, so one connection serves every client in a
+	// process and survives their shutdown. Requires NATS.
+	Conn *nats.Conn
 }
 
 type Client struct {
@@ -59,17 +67,27 @@ type Client struct {
 }
 
 func New(options Options) (*Client, error) {
-	if len(options.Addresses) == 0 {
-		return nil, fmt.Errorf("confhub: at least one server address is required")
-	}
 	if options.Timeout < 0 {
 		return nil, fmt.Errorf("confhub: timeout must be positive")
 	}
+	if options.NATS == nil && options.Conn != nil {
+		return nil, fmt.Errorf("confhub: Options.Conn requires Options.NATS")
+	}
+	if options.NATS != nil {
+		if options.Account != "" || options.Username != "" || options.Password != "" {
+			return nil, fmt.Errorf("confhub: account credentials cannot be combined with NATS")
+		}
+		// ConfHub never opens its own connection: callers decide how many a
+		// process needs, and every client borrows the one they pass in.
+		if options.Conn == nil {
+			return nil, fmt.Errorf("confhub: NATS transport requires Options.Conn; create one with ConnectNATS and share it")
+		}
+		if _, err := normalizeNATSOptions(*options.NATS); err != nil {
+			return nil, err
+		}
+	}
 	if options.Timeout == 0 {
 		options.Timeout = 2 * time.Second
-	}
-	if options.NATS != nil && (options.Account != "" || options.Username != "" || options.Password != "") {
-		return nil, fmt.Errorf("confhub: account credentials cannot be combined with NATS")
 	}
 	username := options.Username
 	if username == "" {
@@ -100,6 +118,9 @@ func New(options Options) (*Client, error) {
 		}
 		addresses = append(addresses, strings.TrimRight(parsed.String(), "/"))
 	}
+	if len(addresses) == 0 && options.NATS == nil {
+		return nil, fmt.Errorf("confhub: at least one server address is required")
+	}
 	tags := map[string]string{}
 	hostname, _ := os.Hostname()
 	tags["sys.hostname"] = hostname
@@ -117,17 +138,26 @@ func New(options Options) (*Client, error) {
 	}
 	raw, _ := json.Marshal(tags)
 	ctx, cancel := context.WithCancel(context.Background())
-	client := &Client{addresses: addresses, tags: string(raw), timeout: options.Timeout, ctx: ctx, cancel: cancel, records: map[Key]Snapshot{}, errors: make(chan error, 1), subscriptions: map[Key]*subscription{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	client := &Client{tags: string(raw), timeout: options.Timeout, ctx: ctx, cancel: cancel, records: map[Key]Snapshot{}, errors: make(chan error, 1), subscriptions: map[Key]*subscription{}, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	if username != "" {
 		client.credentials = &clientCredentials{username: username, password: options.Password}
 	}
 	if options.NATS != nil {
-		transport, err := connectNATS(ctx, addresses, options.Timeout, *options.NATS)
+		transport, err := newNATSTransport(options.Conn, *options.NATS)
 		if err != nil {
 			cancel()
 			return nil, err
 		}
 		client.nats = transport
+		if len(addresses) == 0 {
+			// A borrowed connection already knows its brokers; the cache
+			// identity only needs their normalized, ordered form.
+			for _, server := range options.Conn.Servers() {
+				if address, err := natsAddress(server); err == nil {
+					addresses = append(addresses, address)
+				}
+			}
+		}
 	} else {
 		transport := http.DefaultTransport
 		if standard, ok := transport.(*http.Transport); ok {
@@ -136,11 +166,9 @@ func New(options Options) (*Client, error) {
 		}
 		client.http = &http.Client{Transport: transport}
 	}
+	client.addresses = addresses
 	if err := client.initCache(options.CacheDir); err != nil {
 		cancel()
-		if client.nats != nil {
-			client.nats.conn.Close()
-		}
 		return nil, err
 	}
 	if client.nats == nil {
@@ -314,9 +342,7 @@ func (c *Client) Stop() {
 			}
 			c.resetLocked()
 			c.mu.Unlock()
-			if c.nats != nil {
-				c.nats.conn.Close()
-			}
+			// The NATS connection is borrowed: the owner closes it, not us.
 			if c.ownedTransport != nil {
 				c.ownedTransport.CloseIdleConnections()
 			}

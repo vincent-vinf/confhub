@@ -163,12 +163,20 @@ Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓
 服务端和 Broker 配置见 [部署指南](client-transport-security.md)。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、应用客户端证书与私钥，以及配置互信组 `App` / `app`（取代 `InboxPrefix` / `inbox_prefix`）。此处的 `example_app` 派生请求 subject `confhub.client.v1.get.example_app` 和 inbox 前缀 `_INBOX.confhub.example_app`；订阅 ACL 为 `_INBOX.confhub.example_app.>`，以支持原生客户端可能追加的一级或两级后缀。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。
 
 ```go
+// SDK 不开连接：一个进程每个 App 建一条，所有客户端借用同一条。
+conn, err := confhub.ConnectNATS(ctx, []string{"tls://nats.example.internal:4222"}, 2*time.Second, confhub.NATSOptions{
+    CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
+    App: "example_app",
+})
+if err != nil {
+    return err
+}
+defer conn.Close()
+
 client, err := confhub.New(confhub.Options{
     Addresses: []string{"tls://nats.example.internal:4222"},
-    NATS: &confhub.NATSOptions{
-        CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
-        App: "example_app",
-    },
+    NATS:      &confhub.NATSOptions{App: "example_app"},
+    Conn:      conn,
 })
 ```
 

@@ -1,6 +1,7 @@
 package confhub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,17 +30,25 @@ func TestNATSBrokerDenialsAreNotAvailabilityErrors(t *testing.T) {
 }
 
 func TestNATSOptionValidation(t *testing.T) {
+	// HTTP mode must reject broker URLs: only NATS mode may see tls:// input.
 	for _, options := range []Options{
 		{Addresses: []string{"tls://broker"}},
 		{Addresses: []string{"nats://broker"}},
-		{Addresses: []string{"https://server"}, NATS: &NATSOptions{App: "app"}},
-		{Addresses: []string{"tls://broker", "https://server"}, NATS: &NATSOptions{App: "app"}},
 	} {
 		if client, err := New(options); err == nil || !strings.Contains(err.Error(), "tls://") {
 			if client != nil {
 				client.Stop()
 			}
 			t.Errorf("expected transport mismatch for %v, got %v", options.Addresses, err)
+		}
+	}
+
+	// ConnectNATS owns every check that needs to dial, including addresses.
+	ctx := context.Background()
+	for _, addresses := range [][]string{{"https://server"}, {"tls://broker", "https://server"}, {"broker:4222"}, {}} {
+		if conn, err := ConnectNATS(ctx, addresses, time.Second, NATSOptions{App: "app"}); err == nil {
+			conn.Close()
+			t.Errorf("expected NATS address rejection for %v", addresses)
 		}
 	}
 
@@ -85,13 +94,38 @@ func TestNATSOptionValidation(t *testing.T) {
 		{NATSOptions{App: "app", PollInterval: 99 * time.Millisecond}, "poll interval"},
 		{NATSOptions{App: "App-01_a"}, "CAFile"},
 	} {
-		c, err := New(Options{Addresses: []string{"tls://broker"}, NATS: &tc.options})
+		conn, err := ConnectNATS(ctx, []string{"tls://broker"}, time.Second, tc.options)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			if c != nil {
-				c.Stop()
+			if conn != nil {
+				conn.Close()
 			}
 			t.Errorf("options %+v: expected error mentioning %q, got %v", tc.options, tc.want, err)
 		}
+	}
+}
+
+func TestNATSTransportRequiresBorrowedConnection(t *testing.T) {
+	if c, err := New(Options{Addresses: []string{"tls://broker"}, NATS: &NATSOptions{App: "app", CAFile: "ca", CertFile: "cert", KeyFile: "key"}}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
+		if c != nil {
+			c.Stop()
+		}
+		t.Fatalf("NATS without a borrowed connection must be rejected, got %v", err)
+	}
+	if c, err := New(Options{Addresses: []string{"http://server"}, Conn: &nats.Conn{}}); err == nil || !strings.Contains(err.Error(), "Options.NATS") {
+		if c != nil {
+			c.Stop()
+		}
+		t.Fatalf("Options.Conn without NATS must be rejected, got %v", err)
+	}
+	if _, err := newNATSTransport(nil, NATSOptions{App: "app"}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
+		t.Fatalf("nil connection must be rejected, got %v", err)
+	}
+	// A borrowed connection with the default inbox prefix cannot serve replies.
+	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{App: "app"}); err == nil || !strings.Contains(err.Error(), "inbox prefix") {
+		t.Fatalf("foreign inbox prefix must be rejected, got %v", err)
+	}
+	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{App: "app*"}); err == nil || !strings.Contains(err.Error(), "app") {
+		t.Fatalf("invalid app must be rejected before the connection, got %v", err)
 	}
 }
 
