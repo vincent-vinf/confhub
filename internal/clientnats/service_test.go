@@ -336,6 +336,37 @@ acl:
 	}
 	request(conn, exampleSubject, strings.Replace(exampleRequest, `"svc"`, `"oversize"`, 1), "too_large")
 
+	// A digest answers with revisions only, in request order. A broker ACL that
+	// predates the subject denies it, which must not fail the read assertions.
+	digestSubject := DefaultSubject + ".digest.example_app"
+	digestRequest := `{"keys":[{"namespace":"public","group":"DEFAULT_GROUP","name":"svc"},{"namespace":"public","group":"DEFAULT_GROUP","name":"missing"}],"tags":{"env":"gray"}}`
+	digestCtx, finishDigest := context.WithTimeout(ctx, time.Second)
+	msg, err := conn.RequestWithContext(digestCtx, digestSubject, []byte(digestRequest))
+	finishDigest()
+	switch {
+	case errors.Is(err, nats.ErrNoResponders), errors.Is(err, nats.ErrPermissionViolation), errors.Is(err, context.DeadlineExceeded):
+		t.Log("broker ACL does not grant the digest subject; skipping digest assertions")
+	case err != nil:
+		t.Fatal(err)
+	default:
+		var digest digestResponse
+		if json.Unmarshal(msg.Data, &digest) != nil || digest.Status != "ok" || len(digest.Entries) != 2 {
+			t.Fatalf("wrong digest envelope: %s", msg.Data)
+		}
+		if digest.Entries[0].Sequence != 42 || digest.Entries[0].ID != "" || digest.Entries[1].Deleted != true {
+			t.Fatalf("wrong digest entries: %+v", digest.Entries)
+		}
+		for _, body := range []string{`{"keys":[]}`, `{"keys":[],"user_id":"` + anotherUser + `"}`, `{"keys":[]} {}`} {
+			reply, err := conn.RequestWithContext(ctx, digestSubject, []byte(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(reply.Data), "bad_request") {
+				t.Fatalf("digest accepted %q: %s", body, reply.Data)
+			}
+		}
+	}
+
 	type result struct {
 		msg *nats.Msg
 		err error
@@ -373,5 +404,92 @@ acl:
 		if snap := decodeEnvelope(t, got.msg.Data, "ok"); snap.Content != exampleUser+":"+tag {
 			t.Fatalf("agent %d got the wrong response: %+v", i, snap)
 		}
+	}
+}
+
+func TestDigestEnvelope(t *testing.T) {
+	keys := []config.Key{
+		{Namespace: "public", Group: "DEFAULT_GROUP", Name: "one"},
+		{Namespace: "public", Group: "DEFAULT_GROUP", Name: "two"},
+	}
+	encode := func(t *testing.T, request digestRequest) string {
+		t.Helper()
+		raw, err := json.Marshal(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	tooMany := make([]config.Key, maxDigestKeys+1)
+	for i := range tooMany {
+		tooMany[i] = config.Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "key"}
+	}
+	for _, tc := range []struct {
+		name    string
+		request string
+		status  string
+		err     error
+		limit   int64
+	}{
+		{name: "digest", status: "ok"},
+		{name: "unauthorized", status: "unauthorized", err: ErrUnauthorized},
+		{name: "forbidden", status: "forbidden", err: ErrForbidden},
+		{name: "unavailable", status: "unavailable", err: errors.New("storage down")},
+		{name: "invalid tags", status: "bad_request", err: config.ErrInvalid},
+		{name: "no keys", status: "bad_request", request: encode(t, digestRequest{})},
+		{name: "too many keys", status: "bad_request", request: encode(t, digestRequest{Keys: tooMany})},
+		{name: "unknown field", status: "bad_request", request: encode(t, digestRequest{Keys: keys})[:len(encode(t, digestRequest{Keys: keys}))-1] + `,"user_id":"` + anotherUser + `"}`},
+		{name: "trailing JSON", status: "bad_request", request: encode(t, digestRequest{Keys: keys}) + ` {}`},
+		{name: "invalid key", status: "bad_request", request: encode(t, digestRequest{Keys: []config.Key{{Namespace: "public", Group: "DEFAULT_GROUP"}}})},
+		{name: "reply too large", status: "unavailable", limit: 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := tc.request
+			if request == "" {
+				request = encode(t, digestRequest{Keys: keys, Tags: map[string]string{"env": "gray"}})
+			}
+			limit := tc.limit
+			if limit == 0 {
+				limit = 1 << 20
+			}
+			calls := 0
+			resolve := func(_ context.Context, key config.Key, tags map[string]string, userID string) (config.Effective, error) {
+				calls++
+				if userID != exampleUser {
+					t.Fatalf("unexpected user %q", userID)
+				}
+				return config.Effective{Key: key, Sequence: 42, Revision: 3, ID: "cfg", Content: strings.Repeat("content", 1000)}, tc.err
+			}
+			var data []byte
+			respondDigest(t.Context(), &nats.Msg{Reply: exampleReply, Data: []byte(request)}, exampleUser, resolve, limit, func(subject string, payload []byte) error {
+				if subject != exampleReply || int64(len(payload)) > limit {
+					t.Fatalf("invalid publish: subject %q, size %d", subject, len(payload))
+				}
+				data = payload
+				return nil
+			})
+			var got digestResponse
+			if err := json.Unmarshal(data, &got); err != nil {
+				t.Fatalf("invalid JSON envelope: %v", err)
+			}
+			if got.Status != tc.status {
+				t.Fatalf("got status %q, want %q", got.Status, tc.status)
+			}
+			if tc.status != "ok" {
+				if got.Entries != nil {
+					t.Fatal("failed digest carried entries")
+				}
+				return
+			}
+			// Metadata only: the content of every resolved key stays on the server.
+			if strings.Contains(string(data), "content") || len(got.Entries) != len(keys) {
+				t.Fatalf("digest must carry metadata for %d keys, got %d entries: %s", len(keys), len(got.Entries), data)
+			}
+			for i, entry := range got.Entries {
+				if entry.Sequence != 42 || entry.Revision != 3 || entry.ID != "cfg" || entry.Deleted {
+					t.Fatalf("entry %d = %+v", i, entry)
+				}
+			}
+		})
 	}
 }

@@ -118,10 +118,8 @@ func (c *Client) SubscribeWithOptions(ctx context.Context, key Key, options Subs
 			}
 		}
 	}()
-	if c.nats != nil {
-		c.wg.Add(1)
-		go c.pollNATS(key, sub)
-	} else {
+	if c.nats == nil {
+		// NATS clients share one refresh loop that starts with the client.
 		c.resetLocked()
 	}
 	return value, nil

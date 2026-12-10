@@ -37,7 +37,7 @@ CLI 对应 `--client-http=false`、`--client-nats=true`、`--client-nats-url`、
 
 使用 [`deploy/nats-acl.conf.example`](../deploy/nats-acl.conf.example) 配置专用业务 Broker，或使用隔离的专用 NATS 账号并施加等价的严格 ACL。不要复用已有宽权限账号、导入/导出这些业务 subject，或与 Cloud/Edge 复制通道混用。Broker 必须通过 `verify_and_map: true` 校验并映射客户端证书；示例用户对应证书的 email SAN，Broker 证书的 SAN 必须覆盖客户端拨号用的 DNS/IP。
 
-一个 App 代表一个配置互信组。同组多个 agent 可以共用一个 App 和一套证书/私钥；同组副本能够订阅同组回复，不能互相隔离。不同组必须用不同 App 和独立证书/私钥；responder 也使用独立证书，不能分发给 agent。应用只可发布自己的 `confhub.client.v1.get.<app>`，只可订阅自己的 `_INBOX.confhub.<app>.>`；responder 通过 `confhub.client.v1.get.*` 队列订阅接收请求，只能向已配置应用的 inbox 发布回复。用作用域内的 `.>`，因为原生 NATS 客户端会在 inbox 前缀后追加一或两个字面 token，`.*` 只能匹配一级。自定义请求前缀时同步更新 SDK、ConfHub 和 ACL。
+一个 App 代表一个配置互信组。同组多个 agent 可以共用一个 App 和一套证书/私钥；同组副本能够订阅同组回复，不能互相隔离。不同组必须用不同 App 和独立证书/私钥；responder 也使用独立证书，不能分发给 agent。应用只可发布自己的 `confhub.client.v1.get.<app>` 与 `confhub.client.v1.get.digest.<app>`（后者只返回版本摘要），只可订阅自己的 `_INBOX.confhub.<app>.>`；responder 通过 `confhub.client.v1.get.*` 与 `confhub.client.v1.get.digest.*` 队列订阅接收请求，只能向已配置应用的 inbox 发布回复。用作用域内的 `.>`，因为原生 NATS 客户端会在 inbox 前缀后追加一或两个字面 token，`.*` 只能匹配一级。自定义请求前缀时同步更新 SDK、ConfHub 和 ACL。
 
 每次读取由 ConfHub 将请求 App 映射到本地用户 UUID，并检查用户状态及目标 namespace/group 的 `config.read`；没有有效身份返回 `unauthorized`，无读取权限返回 `forbidden`。每组建议创建专用只读账号，映射使用管理端用户接口返回的 `id`。NATS 不传 ConfHub 用户名、密码或令牌，`CONFHUB_CLIENT_AUTH=optional/off` 不放行匿名 NATS 读取。已经交付的配置和离线缓存不会因撤销授权而擦除。
 

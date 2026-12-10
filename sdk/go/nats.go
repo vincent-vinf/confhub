@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -45,12 +46,32 @@ type NATSOptions struct {
 
 type natsTransport struct {
 	conn        *nats.Conn
+	app         string
 	inboxPrefix string
 	subject     string
+	// digestSubject asks only for revisions, so a poll does not transfer content.
+	digestSubject string
+	// digestOff latches when the server has no digest responder (older server).
+	digestOff bool
 	// Fingerprint the leaf DER rather than the file path or PEM encoding.
 	certFingerprint string
 	pollInterval    time.Duration
 }
+
+// maxDigestKeys matches the server limit: keys past it need another request.
+const maxDigestKeys = 64
+
+// digestEntry is the metadata a poll compares; content is fetched only when it moves.
+type digestEntry struct {
+	Sequence int64  `json:"sequence"`
+	Revision int64  `json:"revision"`
+	ID       string `json:"id,omitempty"`
+	Deleted  bool   `json:"deleted"`
+}
+
+// errDigestUnsupported lets a client fall back to per-key polling against a
+// server that predates the digest subject.
+var errDigestUnsupported = errors.New("confhub: server has no digest responder")
 
 func natsAddress(address string) (string, error) {
 	u, err := url.Parse(address)
@@ -190,7 +211,8 @@ func newNATSTransport(conn *nats.Conn, options NATSOptions) (*natsTransport, err
 		fingerprint = digest(tlsOptions.Certificates[0].Certificate[0])
 	}
 	return &natsTransport{
-		conn: conn, inboxPrefix: inboxPrefix, subject: options.Subject + "." + options.App,
+		conn: conn, app: options.App, inboxPrefix: inboxPrefix, subject: options.Subject + "." + options.App,
+		digestSubject:   options.Subject + ".digest." + options.App,
 		certFingerprint: fingerprint, pollInterval: options.PollInterval,
 	}, nil
 }
@@ -277,35 +299,196 @@ func decodeNATSReply(key Key, data []byte, limit int64) (Snapshot, error) {
 	}
 }
 
-func (c *Client) pollNATS(key Key, sub *subscription) {
+// digest asks for the revisions of up to maxDigestKeys keys at once: one small
+// request per chunk instead of one full configuration per key.
+func (t *natsTransport) digest(ctx context.Context, keys []Key, tags string) ([]digestEntry, error) {
+	request, err := json.Marshal(struct {
+		Keys []Key           `json:"keys"`
+		Tags json.RawMessage `json:"tags,omitempty"`
+	}{keys, json.RawMessage(tags)})
+	if err != nil {
+		return nil, ErrBadRequest
+	}
+	if len(request) > maxNATSRequestBytes {
+		return nil, ErrTooLarge
+	}
+	if limit := t.conn.MaxPayload(); limit > 0 && int64(len(request)) > limit {
+		return nil, ErrTooLarge
+	}
+	if ctx.Err() != nil || !t.conn.IsConnected() {
+		if denial := natsDenial(t.conn.LastError()); denial != nil {
+			return nil, denial
+		}
+		return nil, ErrUnavailable
+	}
+	msg, err := t.conn.RequestWithContext(ctx, t.digestSubject, request)
+	if errors.Is(err, nats.ErrNoResponders) {
+		return nil, errDigestUnsupported
+	}
+	if errors.Is(err, nats.ErrMaxPayload) {
+		return nil, ErrTooLarge
+	}
+	if err != nil {
+		if denial := natsDenial(err); denial != nil {
+			return nil, denial
+		}
+		if denial := natsDenial(t.conn.LastError()); denial != nil {
+			return nil, denial
+		}
+		return nil, ErrUnavailable
+	}
+	return decodeDigestReply(keys, msg.Data, t.conn.MaxPayload())
+}
+
+func decodeDigestReply(keys []Key, data []byte, limit int64) ([]digestEntry, error) {
+	if limit > 0 && int64(len(data)) > limit {
+		return nil, ErrTooLarge
+	}
+	var reply struct {
+		Status  string        `json:"status"`
+		Entries []digestEntry `json:"entries"`
+	}
+	if json.Unmarshal(data, &reply) != nil {
+		return nil, ErrUnavailable
+	}
+	switch reply.Status {
+	case "ok":
+		if len(reply.Entries) != len(keys) {
+			return nil, ErrUnavailable
+		}
+		return reply.Entries, nil
+	case "unauthorized":
+		return nil, ErrUnauthorized
+	case "forbidden":
+		return nil, ErrForbidden
+	case "too_large":
+		return nil, ErrTooLarge
+	case "bad_request":
+		return nil, ErrBadRequest
+	default:
+		return nil, ErrUnavailable
+	}
+}
+
+// pollNATS keeps every subscription fresh from one ticker. A tick asks for the
+// revisions of all watched keys and reads only the ones that moved; a server
+// without the digest subject latches back to per-key reads.
+func (c *Client) pollNATS() {
 	defer c.wg.Done()
 	ticker := time.NewTicker(c.nats.pollInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-sub.ctx.Done():
+		case <-c.ctx.Done():
 			return
 		case <-ticker.C:
-			value, err := c.Get(sub.ctx, key)
-			if err != nil && err != ErrNotFound {
-				if !errors.Is(err, ErrUnavailable) && sub.ctx.Err() == nil && c.ctx.Err() == nil {
-					c.report(err)
-				}
-				continue
-			}
-			c.mu.Lock()
-			if c.subscriptions[key] == sub && sub.ctx.Err() == nil && c.ctx.Err() == nil {
-				// A concurrent Get may have advanced the cache since this poll.
-				current := c.records[key]
-				source := current.Source
-				current.Source = value.Source
-				if current != value {
-					current.Source = source
-					value = current
-				}
-				c.enqueueLocked(sub, value)
-			}
-			c.mu.Unlock()
+			c.refreshSubscriptions()
 		}
 	}
+}
+
+func (c *Client) activeSubscriptions() map[Key]*subscription {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	active := make(map[Key]*subscription, len(c.subscriptions))
+	for key, sub := range c.subscriptions {
+		if sub.ctx.Err() == nil {
+			active[key] = sub
+		}
+	}
+	return active
+}
+
+func (c *Client) refreshSubscriptions() {
+	subs := c.activeSubscriptions()
+	if len(subs) == 0 {
+		return
+	}
+	if !c.nats.digestOff {
+		keys := make([]Key, 0, len(subs))
+		for key := range subs {
+			keys = append(keys, key)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].Namespace != keys[j].Namespace {
+				return keys[i].Namespace < keys[j].Namespace
+			}
+			if keys[i].Group != keys[j].Group {
+				return keys[i].Group < keys[j].Group
+			}
+			return keys[i].Name < keys[j].Name
+		})
+		for start := 0; start < len(keys) && !c.nats.digestOff; start += maxDigestKeys {
+			end := start + maxDigestKeys
+			if end > len(keys) {
+				end = len(keys)
+			}
+			chunk := keys[start:end]
+			entries, err := c.nats.digest(c.ctx, chunk, c.tags)
+			switch {
+			case errors.Is(err, errDigestUnsupported), errors.Is(err, ErrForbidden), errors.Is(err, ErrUnauthorized), errors.Is(err, ErrBadRequest):
+				// A broker ACL that predates the subject denies the publish or the
+				// answer; per-key reads still work, so fall back instead of losing
+				// the subscription.
+				c.nats.digestOff = true
+			case err != nil:
+				if !errors.Is(err, ErrUnavailable) && c.ctx.Err() == nil {
+					c.report(err)
+				}
+			default:
+				for i, key := range chunk {
+					if c.stale(key, entries[i]) {
+						c.refreshOne(key)
+					}
+				}
+			}
+		}
+		if !c.nats.digestOff {
+			return
+		}
+	}
+	for key := range subs {
+		c.refreshOne(key)
+	}
+}
+
+// stale reports whether the server revision differs from what this client holds.
+func (c *Client) stale(key Key, entry digestEntry) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	record, ok := c.records[key]
+	if !ok {
+		return true
+	}
+	return record.Sequence != entry.Sequence || record.Revision != entry.Revision || record.ID != entry.ID || record.Deleted != entry.Deleted
+}
+
+func (c *Client) refreshOne(key Key) {
+	c.mu.Lock()
+	sub := c.subscriptions[key]
+	c.mu.Unlock()
+	if sub == nil {
+		return
+	}
+	value, err := c.Get(sub.ctx, key)
+	if err != nil && err != ErrNotFound {
+		if !errors.Is(err, ErrUnavailable) && sub.ctx.Err() == nil && c.ctx.Err() == nil {
+			c.report(err)
+		}
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.subscriptions[key] != sub || sub.ctx.Err() != nil || c.ctx.Err() != nil {
+		return
+	}
+	// A concurrent Get may have advanced the cache since this poll.
+	current := c.records[key]
+	source := current.Source
+	current.Source = value.Source
+	if current != value {
+		current.Source = source
+		value = current
+	}
+	c.enqueueLocked(sub, value)
 }

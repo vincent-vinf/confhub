@@ -13,17 +13,18 @@ authorization {
   users: [
     # These users must match the email SAN in the corresponding client cert.
     {user: "confhub@config.example", permissions: {
-      # Match the responder's wildcard queue subscription.
-      subscribe: ["confhub.client.v1.get.*"]
+      # Match the responder's wildcard queue subscriptions (reads and digests).
+      subscribe: ["confhub.client.v1.get.*", "confhub.client.v1.get.digest.*"]
       # Native clients may append one (old request style) or two literal tokens.
       publish: ["_INBOX.confhub.example_app.>", "_INBOX.confhub.another_app.>"]
     }},
     {user: "example-app@config.example", permissions: {
-      publish: ["confhub.client.v1.get.example_app"]
+      # The digest subject only carries revisions, but it needs its own grant.
+      publish: ["confhub.client.v1.get.example_app", "confhub.client.v1.get.digest.example_app"]
       subscribe: ["_INBOX.confhub.example_app.>"]
     }},
     {user: "another-app@config.example", permissions: {
-      publish: ["confhub.client.v1.get.another_app"]
+      publish: ["confhub.client.v1.get.another_app", "confhub.client.v1.get.digest.another_app"]
       subscribe: ["_INBOX.confhub.another_app.>"]
     }}
   ]

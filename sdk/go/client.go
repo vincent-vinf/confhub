@@ -174,6 +174,10 @@ func New(options Options) (*Client, error) {
 	if client.nats == nil {
 		client.wg.Add(1)
 		go func() { defer client.wg.Done(); client.watch() }()
+	} else {
+		// One refresh loop per client keeps every subscription current.
+		client.wg.Add(1)
+		go client.pollNATS()
 	}
 	return client, nil
 }

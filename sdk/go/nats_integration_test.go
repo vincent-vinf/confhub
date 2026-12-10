@@ -409,3 +409,114 @@ func newBorrowedTransport(t *testing.T, conn *nats.Conn, options NATSOptions) *n
 	}
 	return transport
 }
+
+// Polling must ask for revisions, not for the configuration, and must read the
+// content again only when the revision it sees differs from the cached one.
+func TestNATSDigestPollingTransfersOnlyRevisions(t *testing.T) {
+	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
+	if address == "" {
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{CA,CERT,KEY} for a dedicated mTLS broker")
+	}
+	options := brokerIntegrationNATSOptions()
+	options.PollInterval = 100 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conn, err := ConnectNATS(ctx, []string{address}, time.Second, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "digest"}
+	var revision atomic.Int64
+	revision.Store(1)
+	envelope := func(status string, snapshot *Snapshot) []byte {
+		t.Helper()
+		raw, err := json.Marshal(struct {
+			Status   string    `json:"status"`
+			Snapshot *Snapshot `json:"snapshot,omitempty"`
+		}{status, snapshot})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	var gets, digests atomic.Int64
+	if _, err := conn.Subscribe(options.Subject+"."+options.App, func(msg *nats.Msg) {
+		gets.Add(1)
+		seq := revision.Load()
+		if err := msg.Respond(envelope("ok", &Snapshot{Key: key, ID: "cfg", Sequence: seq, Revision: seq, Version: seq, Content: "value", Format: "text"})); err != nil {
+			t.Errorf("publish snapshot: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Subscribe(options.Subject+".digest."+options.App, func(msg *nats.Msg) {
+		digests.Add(1)
+		var request struct {
+			Keys []Key `json:"keys"`
+		}
+		if err := json.Unmarshal(msg.Data, &request); err != nil {
+			t.Errorf("decode digest request: %v", err)
+		}
+		entries := make([]digestEntry, 0, len(request.Keys))
+		seq := revision.Load()
+		for range request.Keys {
+			entries = append(entries, digestEntry{Sequence: seq, Revision: seq, ID: "cfg"})
+		}
+		raw, err := json.Marshal(struct {
+			Status  string        `json:"status"`
+			Entries []digestEntry `json:"entries"`
+		}{"ok", entries})
+		if err != nil {
+			t.Errorf("encode digest reply: %v", err)
+			return
+		}
+		if err := msg.Respond(raw); err != nil {
+			t.Errorf("publish digest: %v", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.FlushWithContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := New(Options{Addresses: []string{address}, NATS: &options, Conn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		closeCtx, finish := context.WithTimeout(context.Background(), 2*time.Second)
+		defer finish()
+		_ = client.Close(closeCtx)
+	}()
+	changes := make(chan int64, 4)
+	if _, err := client.SubscribeWithOptions(ctx, key, SubscribeOptions{SkipInitial: true}, func(_ context.Context, value Snapshot) {
+		select {
+		case changes <- value.Revision:
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if got := gets.Load(); got != 1 {
+		t.Fatalf("unchanged key was re-read %d times; want only the initial read", got)
+	}
+	if digests.Load() < 2 {
+		t.Fatalf("digest polls = %d; want the client to keep polling", digests.Load())
+	}
+	revision.Store(2)
+	select {
+	case got := <-changes:
+		if got != 2 {
+			t.Fatalf("callback revision = %d, want 2", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("digest change did not reach the callback")
+	}
+	if gets.Load() < 2 {
+		t.Fatal("changed key was not read again")
+	}
+}

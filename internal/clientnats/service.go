@@ -33,6 +33,8 @@ const (
 	maxRequest    = 256 << 10 // permits a full set of JSON-escaped tags
 	inboxBase     = "_INBOX.confhub."
 	parallelReads = 8
+	// A digest request stays small enough for one datagram and one worker slot.
+	maxDigestKeys = 64
 )
 
 var (
@@ -195,35 +197,57 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 	var jobs sync.WaitGroup
 	defer func() { cancel(); jobs.Wait() }()
 	slots := make(chan struct{}, parallelReads)
-	for {
-		msg, err := sub.NextMsgWithContext(ctx)
-		if err != nil {
-			return err
-		}
-		app, ok := replyApp(msg.Subject, requestPrefix, msg.Reply)
-		if !ok {
-			continue // Never reply outside the app authorized to publish this request.
-		}
-		userID := s.accounts[app]
-		if userID == "" {
-			publishStatus(conn.Publish, msg.Reply, "unauthorized")
-			continue
-		}
-		// Wait for a worker slot instead of shedding the request. Bursts must
-		// not fail while other instances still have capacity; the subscription
-		// pending limits bound the queue.
-		select {
-		case slots <- struct{}{}:
-			jobs.Go(func() {
-				defer func() { <-slots }()
-				request, cancel := context.WithTimeout(ctx, 2*time.Second)
-				defer cancel()
-				respond(request, msg, userID, resolve, conn.MaxPayload(), conn.Publish)
-			})
-		case <-ctx.Done():
-			return ctx.Err()
+	// A digest subscription keeps polling cheap: clients ask for the revision of
+	// their watched keys and only read the ones that moved. A broker ACL that
+	// predates the subject must not take the read responder down with it.
+	digestSub, err := conn.QueueSubscribeSync(s.subject+".digest.*", "confhub-client-config")
+	if err != nil {
+		slog.Warn("business NATS digest responder unavailable; clients fall back to per-key reads", "error", err)
+		digestSub = nil
+	} else if err := digestSub.SetPendingLimits(128, 4<<20); err != nil {
+		return err
+	}
+	errs := make(chan error, 2)
+	serve := func(sub *nats.Subscription, prefix string, handler func(context.Context, *nats.Msg, string, Resolve, int64, func(string, []byte) error)) {
+		for {
+			msg, err := sub.NextMsgWithContext(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			app, ok := replyApp(msg.Subject, prefix, msg.Reply)
+			if !ok {
+				continue // Never reply outside the app authorized to publish this request.
+			}
+			userID := s.accounts[app]
+			if userID == "" {
+				publishStatus(conn.Publish, msg.Reply, "unauthorized")
+				continue
+			}
+			// Wait for a worker slot instead of shedding the request. Bursts must
+			// not fail while other instances still have capacity; the subscription
+			// pending limits bound the queue.
+			select {
+			case slots <- struct{}{}:
+				jobs.Go(func() {
+					defer func() { <-slots }()
+					request, cancel := context.WithTimeout(ctx, 2*time.Second)
+					defer cancel()
+					handler(request, msg, userID, resolve, conn.MaxPayload(), conn.Publish)
+				})
+			case <-ctx.Done():
+				errs <- ctx.Err()
+				return
+			}
 		}
 	}
+	jobs.Go(func() { serve(sub, requestPrefix, respond) })
+	if digestSub != nil {
+		jobs.Go(func() { serve(digestSub, s.subject+".digest.", respondDigest) })
+	}
+	err = <-errs
+	cancel()
+	return err
 }
 
 type response struct {
@@ -280,4 +304,72 @@ func respond(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve,
 			_ = publish(msg.Reply, payload)
 		}
 	}
+}
+
+// A digest request carries the keys one client watches plus the tags it reads
+// with, so the revision it gets back is the revision its own Get would return.
+type digestRequest struct {
+	Keys []config.Key      `json:"keys"`
+	Tags map[string]string `json:"tags,omitempty"`
+}
+
+type digestEntry struct {
+	Sequence int64  `json:"sequence"`
+	Revision int64  `json:"revision"`
+	ID       string `json:"id,omitempty"`
+	Deleted  bool   `json:"deleted"`
+}
+
+type digestResponse struct {
+	Status  string        `json:"status"`
+	Entries []digestEntry `json:"entries,omitempty"`
+}
+
+// respondDigest answers with metadata only: the content stays on the server
+// until a revision actually moved. Authorization is the same as a full read,
+// and one denial fails the whole request instead of hiding a partial answer.
+func respondDigest(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
+	fail := func(status string) { publishStatus(publish, msg.Reply, status) }
+	if len(msg.Data) > maxRequest {
+		fail("bad_request")
+		return
+	}
+	var request digestRequest
+	decoder := json.NewDecoder(bytes.NewReader(msg.Data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || len(request.Keys) == 0 || len(request.Keys) > maxDigestKeys {
+		fail("bad_request")
+		return
+	}
+	for _, key := range request.Keys {
+		if key.Validate() != nil {
+			fail("bad_request")
+			return
+		}
+	}
+	entries := make([]digestEntry, 0, len(request.Keys))
+	for _, key := range request.Keys {
+		value, err := resolve(ctx, key, request.Tags, userID)
+		switch {
+		case errors.Is(err, ErrUnauthorized):
+			fail("unauthorized")
+			return
+		case errors.Is(err, ErrForbidden):
+			fail("forbidden")
+			return
+		case errors.Is(err, config.ErrInvalid):
+			fail("bad_request")
+			return
+		case err != nil || ctx.Err() != nil:
+			fail("unavailable")
+			return
+		}
+		entries = append(entries, digestEntry{Sequence: value.Sequence, Revision: value.Revision, ID: value.ID, Deleted: value.Deleted})
+	}
+	payload, err := json.Marshal(digestResponse{Status: "ok", Entries: entries})
+	if err != nil || int64(len(payload)) > brokerMax {
+		fail("unavailable")
+		return
+	}
+	_ = publish(msg.Reply, payload)
 }

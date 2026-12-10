@@ -235,3 +235,54 @@ func TestDecodeNATSReply(t *testing.T) {
 		})
 	}
 }
+
+func TestDigestReplyDecoding(t *testing.T) {
+	keys := []Key{{Namespace: "public", Group: "DEFAULT_GROUP", Name: "one"}, {Namespace: "public", Group: "DEFAULT_GROUP", Name: "two"}}
+	ok := `{"status":"ok","entries":[{"sequence":7,"revision":2,"id":"a"},{"sequence":8,"revision":3,"id":"b","deleted":true}]}`
+	entries, err := decodeDigestReply(keys, []byte(ok), 1<<20)
+	if err != nil || len(entries) != 2 || entries[0].Sequence != 7 || !entries[1].Deleted || entries[1].ID != "b" {
+		t.Fatalf("valid digest: %+v, %v", entries, err)
+	}
+	for _, tc := range []struct {
+		data  string
+		limit int64
+		want  error
+	}{
+		{`{"status":"ok","entries":[]}`, 1 << 20, ErrUnavailable},
+		{`{"status":"ok","entries":[{"sequence":1,"revision":1,"id":"a"}]}`, 1 << 20, ErrUnavailable},
+		{`{"status":"unauthorized"}`, 1 << 20, ErrUnauthorized},
+		{`{"status":"forbidden"}`, 1 << 20, ErrForbidden},
+		{`{"status":"bad_request"}`, 1 << 20, ErrBadRequest},
+		{`{"status":"too_large"}`, 1 << 20, ErrTooLarge},
+		{`{"status":"unavailable"}`, 1 << 20, ErrUnavailable},
+		{`not json`, 1 << 20, ErrUnavailable},
+		{ok, 8, ErrTooLarge},
+	} {
+		if _, err := decodeDigestReply(keys, []byte(tc.data), tc.limit); !errors.Is(err, tc.want) {
+			t.Errorf("decodeDigestReply(%s, limit %d) = %v, want %v", tc.data, tc.limit, err, tc.want)
+		}
+	}
+}
+
+func TestDigestStaleness(t *testing.T) {
+	client := &Client{records: map[Key]Snapshot{}, ctx: context.Background()}
+	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "one"}
+	if !client.stale(key, digestEntry{}) {
+		t.Fatal("an unknown key is always stale")
+	}
+	client.records[key] = Snapshot{Key: key, Sequence: 3, Revision: 2, ID: "cfg"}
+	for _, tc := range []struct {
+		entry digestEntry
+		want  bool
+	}{
+		{digestEntry{Sequence: 3, Revision: 2, ID: "cfg"}, false},
+		{digestEntry{Sequence: 4, Revision: 2, ID: "cfg"}, true},
+		{digestEntry{Sequence: 3, Revision: 3, ID: "cfg"}, true},
+		{digestEntry{Sequence: 3, Revision: 2, ID: "other"}, true},
+		{digestEntry{Sequence: 3, Revision: 2, ID: "cfg", Deleted: true}, true},
+	} {
+		if got := client.stale(key, tc.entry); got != tc.want {
+			t.Errorf("stale(%+v) = %v, want %v", tc.entry, got, tc.want)
+		}
+	}
+}
