@@ -1,56 +1,27 @@
-# Dedicated ConfHub business-config broker; do not reuse a broad or replication account.
-# Mount certs read-only. Use a separate responder cert and one identity per configuration group.
+# Example dedicated business-config broker, for an isolated trusted network only.
+# Inject independent password verifiers (prefer bcrypt) via private broker environment.
+# The client receives the corresponding original password, not the hash.
 port: 4222
 max_payload: 1048576
-tls {
-  cert_file: "/etc/nats/tls/server.crt"
-  key_file: "/etc/nats/tls/server.key"
-  ca_file: "/etc/nats/tls/ca.crt"
-  verify_and_map: true
-}
-
-# The group list below is where an edge grants access to configuration groups.
-# A certificate maps to one or more groups; adding a group to the allow list is
-# the only way to add access. ConfHub does not check accounts or config.read
-# grants on this path, so the broker ACL is the sole authority.
-authorization {
-  users: [
-    # These users must match the email SAN in the corresponding client cert.
-    # The main site certificate (fleet/cloud or fleet/edge-01) both answers reads
-    # and may read the groups its ACL lists. It is never handed to an agent.
-    {user: "confhub@config.example", permissions: {
-      # As responder: one queue subscription covering <namespace>.<group> below "read".
-      subscribe: {
-        allow: ["confhub.client.v2.edge-01.read.*.*",
-                # As a client: only this site's reply space for its own groups.
-                "confhub.reply.v2.edge-01.read.fleet.edge-01.>",
-                "confhub.reply.v2.edge-01.read.fleet.edge-shared.>"]
-        # Never mix the replication channel or the retired v1 subjects into this account.
-        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
-      }
-      publish: {
-        allow: ["confhub.client.v2.edge-01.read.fleet.edge-01",
-                "confhub.client.v2.edge-01.read.fleet.edge-shared",
-                # As responder: replies for every group this identity serves.
-                # Granting a new group also means allowing its reply prefix here,
-                # otherwise the responder cannot answer that group at all.
-                "confhub.reply.v2.edge-01.read.fleet.edge-01.>",
-                "confhub.reply.v2.edge-01.read.fleet.edge-shared.>",
-                "confhub.reply.v2.edge-01.read.fleet.edge-01-agent.>"]
-        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
-      }
-    }},
-    # An agent certificate may only read its own agent group, and its replies stay
-    # in that group's reply prefix, so it cannot subscribe to another group's answers.
-    {user: "edge-01-agent@config.example", permissions: {
-      publish: {
-        allow: ["confhub.client.v2.edge-01.read.fleet.edge-01-agent"]
-        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
-      }
-      subscribe: {
-        allow: ["confhub.reply.v2.edge-01.read.fleet.edge-01-agent.>"]
-        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
-      }
-    }}
-  ]
+accounts {
+  BODESI {
+    users: [
+      {user: "confhub-responder", password: $NATS_RESPONDER_PASSWORD, permissions: {
+        subscribe: {allow: ["confhub.client.v2.edge-01.read.*.*"]}
+        publish: {allow: ["confhub.reply.v2.edge-01.read.fleet.edge-01.>",
+                          "confhub.reply.v2.edge-01.read.fleet.edge-shared.>",
+                          "confhub.reply.v2.edge-01.read.fleet.edge-01-agent.>"]}
+      }},
+      {user: "edge-01", password: $NATS_EDGE_PASSWORD, permissions: {
+        publish: {allow: ["confhub.client.v2.edge-01.read.fleet.edge-01",
+                          "confhub.client.v2.edge-01.read.fleet.edge-shared"]}
+        subscribe: {allow: ["confhub.reply.v2.edge-01.read.fleet.edge-01.>",
+                            "confhub.reply.v2.edge-01.read.fleet.edge-shared.>"]}
+      }},
+      {user: "edge-01-agent", password: $NATS_AGENT_PASSWORD, permissions: {
+        publish: {allow: ["confhub.client.v2.edge-01.read.fleet.edge-01-agent"]}
+        subscribe: {allow: ["confhub.reply.v2.edge-01.read.fleet.edge-01-agent.>"]}
+      }}
+    ]
+  }
 }

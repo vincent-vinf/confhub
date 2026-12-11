@@ -81,7 +81,7 @@ _ = err
 
 客户端令牌只证明密码已通过校验；每次 HTTP 读取和 WebSocket 订阅仍按账号当前授权检查。禁用账号或修改授权通常会在数秒内生效，WebSocket 会因账号 revision 变化而断开并由 SDK 重建订阅。令牌到期也会触发重连和重新登录。使用明文 HTTP 时密码和令牌没有传输保护。
 
-Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket。NATS 不发送 ConfHub 凭据，使用 Broker mTLS 证书与严格 subject ACL；授权只由 Broker 决定，ConfHub 不再映射 App 到本地用户。
+Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket。NATS 不发送 ConfHub 凭据，使用 Broker 密码认证与严格 subject ACL；授权只由 Broker 决定，ConfHub 不再映射 App 到本地用户。
 
 此接口合并初始读取与订阅注册，不需要先调用 `Get`；多地址故障切换仍可能产生多个 HTTP 请求。返回注册时的初始快照，后续通知可能在方法返回前开始执行。若应用需要依赖返回的初始内容处理通知，应在回调中等待初始内容完成初始化。替换失败保留原订阅；成功替换会取消原回调的 context，已经进入的原回调可能继续完成。传入 context 管理整个订阅生命周期，不应使用仅供一次读取的短超时 context。
 
@@ -156,16 +156,16 @@ asyncio.run(main())
 
 异步客户端在首次使用的 event loop 上运行。同步入口拥有独立后台 event loop，不调用 `asyncio.run`，可在已有 event loop 的程序中构造；若在协程内调用同步方法，使用 `asyncio.to_thread`，避免阻塞应用线程。同步和异步回调都支持：同步回调在工作线程执行，异步回调在 SDK event loop 执行。回调与网络接收独立，异步回调应使用异步 I/O，同步回调应及时返回。关闭会取消回调任务；已经执行中的同步函数无法被 Python 强制终止。
 
-Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓存抛出 `Unavailable`，关闭后抛出 `Closed`。账号密码错误抛出 `Unauthorized`，没有目标 namespace/group 的读取授权抛出 `Forbidden`。`Client` 和 `AsyncClient` 都接受 `account`、`username`、`password` 关键字参数；配置了凭证但 Broker/服务器不可达时，仍按原有规则尝试内存或磁盘缓存。异步缓存/回调异常可从 `AsyncClient.errors` 获取。
+Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓存抛出 `Unavailable`，关闭后抛出 `Closed`。账号密码错误抛出 `Unauthorized`，没有目标 namespace/group 的读取授权抛出 `Forbidden`。`Client` 和 `AsyncClient` 都接受 `account`、`username`、`password` 关键字参数；HTTP/WebSocket 服务器不可达时，仍按原有规则尝试内存或磁盘缓存；NATS 密码认证另见下节。异步缓存/回调异常可从 `AsyncClient.errors` 获取。
 
-## NATS mTLS
+## NATS 密码认证
 
-服务端和 Broker 配置见 [部署指南](client-transport-security.md)。NATS 请求 subject 为 `<Subject>.read.<namespace>.<group>`，回复为 `confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce>`，没有 `_INBOX` 前缀。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、客户端证书与私钥，以及**带站点**的 `Subject` / `subject`（默认 `confhub.client.v2`，应设为如 `confhub.client.v2.edge-01`）。namespace 和 group 来自 `Key`，各限 `[A-Za-z0-9_-]{1,64}`；证书能读哪些分组由 Broker ACL 决定，添加分组就是添加访问。Go SDK 的订阅每个轮询周期对每个 namespace+group 组合请求一次版本摘要（单次最多 64 个 id），只有 revision 变化的 key 才重新读取；服务端尚未提供 digest responder 时自动退回逐 key 读取。摘要只返回 sequence/revision/id/deleted 元数据。Python SDK 逐 key 轮询。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。v2 失败不会回退到 v1 或 HTTP，也不复用 v1 缓存。
+服务端和 Broker 配置见 [部署指南](client-transport-security.md)。NATS v2 请求为 `<Subject>.read.<namespace>.<group>`，回复为 `confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce>`，不使用 `_INBOX`。仅接受无 userinfo 的 `nats://` 地址，显式传入 Broker 用户名、密码及带站点的 subject。SDK 不读取环境；业务入口必须先注入并校验凭据，再连接 Broker，不能从待拉取的配置中获取密码。明文链路仅用于可信隔离网络。Go 订阅每轮按 namespace/group 请求版本摘要（每批最多 64 个 id），Python 按 key 轮询。
 
 ```go
-// SDK 不开连接：一个进程每张客户端证书建一条，所有客户端借用同一条。
-conn, err := confhub.ConnectNATS(ctx, []string{"tls://nats.example.internal:4222"}, 2*time.Second, confhub.NATSOptions{
-    CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
+// 每个 Broker 身份建立自己的连接。user/password 由应用入口提供。
+conn, err := confhub.ConnectNATS(ctx, []string{"nats://nats.example.internal:4222"}, 2*time.Second, confhub.NATSOptions{
+    User: user, Password: password,
     Subject: "confhub.client.v2.edge-01",
 })
 if err != nil {
@@ -174,7 +174,7 @@ if err != nil {
 defer conn.Close()
 
 client, err := confhub.New(confhub.Options{
-    Addresses: []string{"tls://nats.example.internal:4222"},
+    Addresses: []string{"nats://nats.example.internal:4222"},
     NATS:      &confhub.NATSOptions{Subject: "confhub.client.v2.edge-01"},
     Conn:      conn,
 })
@@ -188,10 +188,9 @@ python -m pip install './sdk/python[nats]'
 from confhub import Client, NATSOptions
 
 with Client(
-    ["tls://nats.example.internal:4222"],
+    ["nats://nats.example.internal:4222"],
     nats=NATSOptions(
-        ca_file="/run/certs/ca.crt", cert_file="/run/certs/app.crt",
-        key_file="/run/certs/app.key", subject="confhub.client.v2.edge-01",
+        user=user, password=password, subject="confhub.client.v2.edge-01",
     ),
 ) as client:
     ...
@@ -199,7 +198,7 @@ with Client(
 
 `AsyncClient` 使用同样的 `nats=` 参数。`Get`/`get()` 直接请求 NATS；`Subscribe`/`subscribe()` 按周期逐 key 通过 NATS 重新读取已订阅的键并通知变化（默认 2 秒，可通过 `PollInterval` / `poll_interval` 调整），不使用 WebSocket，也不保证捕获每个中间版本。NATS 订阅不会作为 WebSocket 连接出现在管理控制台的在线客户端列表。
 
-`Subject` / `subject` 配置请求前缀，须与服务端、Broker ACL 中的站点一致。NATS v2 与 v1 的每 App subject、`_INBOX` 回复和 app→用户映射不兼容。请求最多 256 KiB，回复为一条编码 JSON，大小受 Broker 协商的 `max_payload` 限制；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。明确的认证或授权拒绝、超限和无效请求不会回退到缓存；Broker 不可达时仍按原离线缓存策略处理。
+`Subject` / `subject` 配置请求前缀，须与服务端、Broker ACL 中的站点一致。NATS v2 与 v1 的每 App subject、`_INBOX` 回复和 app→用户映射不兼容。请求最多 256 KiB，回复为一条编码 JSON，大小受 Broker 协商的 `max_payload` 限制；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。密码模式 NATS 的读取必须在线确认，认证失败、撤权和暂时无法确认权限均不会回退到缓存。缓存域与 mTLS/v1 独立，以 Broker 地址、subject 和用户名隔离，不包含密码。
 
 ## 共同语义
 
@@ -210,7 +209,7 @@ with Client(
 - 默认 WebSocket 模式故障先切换地址；全部失败后约 500ms 起指数退避，加随机抖动，最大 30s，并使用服务端 Ping/Pong 检测断线。每个地址的 HTTP/握手时限默认为 2s。
 - 回调在有效版本、配置身份、命中规则、正文、格式或存在状态变化时触发。同名 beta 更新也触发回调；仅配置修订变化但当前客户端有效状态不变时不通知。快速变更或慢回调可能合并中间状态；保证收敛到最新状态，不提供每个历史版本的事件队列。
 - 按流序号及实例身份抵御晚到 HTTP/旧连接结果。beta 使用 `beta=true/version=0`，全量使用 `beta=false/version:N`；rule_id 仅表示匹配规则。beta 标识会保存到磁盘缓存，离线读取仍能识别。版本号不用于单独判断内容变化。明确删除立即清除正文及磁盘文件，保留内存删除水位；重建后的主版本 1 使用新身份。服务端和 Go/Python SDK 必须一同升级。
-- 获取总是先访问服务端，连接失败才回退缓存；明确的删除不会回退旧正文。首次启动断网且无缓存明确报错。返回的磁盘快照也建立排序水位，晚到的较旧在线查询不能覆盖它。
+- 获取总是先访问服务端。HTTP/WebSocket 仅在连接失败时可回退缓存；NATS 不回退。明确的删除不会回退旧正文。返回的 HTTP 磁盘快照也建立排序水位，晚到的较旧在线查询不能覆盖它。
 - 磁盘缓存可选，文件权限 0600，目录权限 0700，使用临时文件加原子替换。SDK 不解析、合并或注入应用配置，也不加密缓存；缓存目录应由应用自身管理。
 - 同一缓存目录和地址/标签组合由一个活跃客户端管理；多个进程或客户端应各自使用独立缓存目录，避免彼此覆盖缓存文件。
 

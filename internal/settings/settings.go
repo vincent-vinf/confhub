@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/replication/transport"
 )
@@ -28,7 +27,7 @@ type Settings struct {
 	ReplicationLease, ReplicationStandbyInterval                                     time.Duration
 	ReadOnly                                                                         bool
 	ReplicationUsers                                                                 bool
-	ReplicationNATSOptions                                                           []nats.Option
+	ReplicationNATSAuth                                                              transport.NATSAuth
 	ClientHTTP, ClientNATS                                                           bool
 	ClientNATSOptions                                                                clientnats.Options
 	ClientAuth                                                                       string
@@ -61,16 +60,9 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.ReplicationSubject, "replication-subject", env("REPLICATION_SUBJECT", "confhub.replication"), "NATS replication subject prefix")
 	replicationUsers, replicationUsersErr := strconv.ParseBool(env("REPLICATION_USERS", "false"))
 	f.BoolVar(&s.ReplicationUsers, "replication-users", replicationUsers, "replicate cloud users to edge over verified TLS")
-	var natsTLS transport.NATSClientTLS
-	tlsRequired := f.String("replication-tls-required", env("REPLICATION_TLS_REQUIRED", "false"), "require verified TLS for NATS replication")
-	f.StringVar(&natsTLS.CAFile, "replication-tls-ca-file", env("REPLICATION_TLS_CA_FILE", ""), "PEM CA bundle for NATS replication (default: system roots)")
-	f.StringVar(&natsTLS.CertFile, "replication-tls-cert-file", env("REPLICATION_TLS_CERT_FILE", ""), "optional NATS replication client certificate PEM")
-	f.StringVar(&natsTLS.KeyFile, "replication-tls-key-file", env("REPLICATION_TLS_KEY_FILE", ""), "optional NATS replication client private key PEM")
-	f.StringVar(&s.ClientNATSOptions.URL, "client-nats-url", env("CLIENT_NATS_URL", ""), "business NATS broker tls:// URLs")
+	f.StringVar(&s.ClientNATSOptions.URL, "client-nats-url", env("CLIENT_NATS_URL", ""), "business NATS broker nats:// URLs without credentials")
 	f.StringVar(&s.ClientNATSOptions.Subject, "client-nats-subject", env("CLIENT_NATS_SUBJECT", clientnats.DefaultSubject), "business NATS request subject prefix, for example confhub.client.v2.edge-01")
-	f.StringVar(&s.ClientNATSOptions.CAFile, "client-nats-ca-file", env("CLIENT_NATS_CA_FILE", ""), "PEM CA for business NATS broker verification")
-	f.StringVar(&s.ClientNATSOptions.CertFile, "client-nats-cert-file", env("CLIENT_NATS_CERT_FILE", ""), "business NATS mTLS client certificate")
-	f.StringVar(&s.ClientNATSOptions.KeyFile, "client-nats-key-file", env("CLIENT_NATS_KEY_FILE", ""), "business NATS mTLS client key")
+
 	f.StringVar(&s.ClientAuth, "client-auth", env("CLIENT_AUTH", "required"), "client authentication for HTTP/WS: off, optional or required")
 	// Register string defaults so invalid environment values are rejected rather
 	// than silently replaced by defaults.
@@ -184,6 +176,16 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	if s.ReplicationLease < 3*time.Second {
 		return s, fmt.Errorf("replication-lease must be at least 3s")
 	}
+	if !s.Migrate && s.ClientNATS {
+		if err := transport.ValidateNATSAddress(s.ClientNATSOptions.URL); err != nil {
+			return s, fmt.Errorf("CONFHUB_CLIENT_NATS_URL: %w", err)
+		}
+		user, password, err := natsCredentials(getenv, "CONFHUB_CLIENT_NATS")
+		if err != nil {
+			return s, err
+		}
+		s.ClientNATSOptions.User, s.ClientNATSOptions.Password = user, password
+	}
 	if !s.Migrate && s.ClientNATS && s.Role != "standalone" && s.ReplicationTransport == "nats" &&
 		(s.ClientNATSOptions.Subject == s.ReplicationSubject || strings.HasPrefix(s.ClientNATSOptions.Subject, s.ReplicationSubject+".")) {
 		return s, fmt.Errorf("business NATS subject must not use the replication subject namespace")
@@ -196,33 +198,17 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 			if !transport.ValidSubject(s.ReplicationSubject) {
 				return s, fmt.Errorf("invalid NATS replication subject")
 			}
-			natsTLS.Required, err = strconv.ParseBool(*tlsRequired)
-			if err != nil {
-				return s, fmt.Errorf("replication-tls-required must be boolean")
+			if s.ReplicationUsers {
+				return s, fmt.Errorf("replication-users requires verified WebSocket TLS in password-only NATS mode")
 			}
-			for _, seed := range strings.Split(s.ReplicationURL, ",") {
-				u, err := url.Parse(strings.TrimSpace(seed))
-				if err != nil || u.Hostname() == "" || (u.Scheme != "nats" && u.Scheme != "tls") || strings.Contains(seed, "#") || u.RawQuery != "" || u.ForceQuery || (u.Path != "" && u.Path != "/") {
-					return s, fmt.Errorf("invalid NATS replication URL")
-				}
-				if port := u.Port(); port != "" {
-					number, err := strconv.ParseUint(port, 10, 16)
-					if err != nil || number == 0 {
-						return s, fmt.Errorf("invalid NATS replication URL port")
-					}
-				} else if u.Path != "" {
-					// nats.go appends its default port to the seed string, not to the URL host.
-					return s, fmt.Errorf("invalid NATS replication URL: a trailing slash requires an explicit port")
-				}
-				natsTLS.Required = natsTLS.Required || u.Scheme == "tls"
+			if err := transport.ValidateNATSAddress(s.ReplicationURL); err != nil {
+				return s, fmt.Errorf("CONFHUB_REPLICATION_URL: %w", err)
 			}
-			if s.ReplicationUsers && !natsTLS.Required {
-				return s, fmt.Errorf("replication-users requires verified NATS TLS (replication-tls-required or tls://)")
-			}
-			s.ReplicationNATSOptions, err = natsTLS.Options()
+			user, password, err := natsCredentials(getenv, "CONFHUB_REPLICATION_NATS")
 			if err != nil {
 				return s, err
 			}
+			s.ReplicationNATSAuth = transport.NATSAuth{User: user, Password: password}
 		} else if s.Role == "cloud" && s.ReplicationUsers && !s.HTTPS.Enabled {
 			return s, fmt.Errorf("replication-users over WebSocket requires HTTPS on the cloud listener")
 		} else if s.Role == "edge" {
@@ -240,4 +226,15 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	}
 	return s, nil
 }
+func natsCredentials(getenv func(string) string, prefix string) (string, string, error) {
+	user, password := getenv(prefix+"_USER"), getenv(prefix+"_PASSWORD")
+	if strings.TrimSpace(user) == "" {
+		return "", "", fmt.Errorf("%s_USER is required", prefix)
+	}
+	if password == "" {
+		return "", "", fmt.Errorf("%s_PASSWORD is required", prefix)
+	}
+	return user, password, nil
+}
+
 func FromEnvironment(args []string) (Settings, error) { return Parse(args, os.Getenv) }

@@ -49,7 +49,7 @@ python3 tests/run.py --report-dir test-results/acceptance --coverage-gates
 
 这套环境验证真实进程和数据库链路，服务进程也受 race 检查。数据库实例、代理和故障控制器均为本次运行所有，不操作现有 Compose 服务。
 
-同步模块的真实 PostgreSQL/NATS 测试随集成层执行。业务 NATS mTLS 的独立验证入口为 `tests/client-nats-mtls.sh`，使用专用临时 Broker 与严格 ACL（见[部署指南](client-transport-security.md#验证)），不使用复制 Broker。完整云边部署和故障注入使用独立入口 `make test-cloud-edge`，范围与结果见 [云边测试记录](cloud-edge-testing.md)。
+同步模块的真实 PostgreSQL/NATS 测试随集成层执行。业务 NATS 密码模式 的独立验证入口为 `tests/client-nats-password.sh`，使用专用临时 Broker 与严格 ACL（见[部署指南](client-transport-security.md#验证)），不使用复制 Broker。完整云边部署和故障注入使用独立入口 `make test-cloud-edge`，范围与结果见 [云边测试记录](cloud-edge-testing.md)。
 
 默认执行 `unit,integration,system,frontend` 四层，系统套件执行 `business,protocol,concurrency,random,presence,users,audit,batch,archive,faults`。默认并发为 32 写入者、100 订阅客户端、10 配置、10 轮，随机种子为 20261010。这是正确性回归，不是容量压测。
 

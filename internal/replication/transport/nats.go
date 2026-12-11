@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
+	"github.com/vincent-vinf/confhub/internal/natsbroker"
 	"github.com/vincent-vinf/confhub/internal/replication"
 	"github.com/vincent-vinf/confhub/internal/replication/wire"
 	"google.golang.org/protobuf/proto"
@@ -40,8 +41,28 @@ type natsConn struct {
 	out      chan []byte
 }
 
-func connectNATS(ctx context.Context, address string, tlsOptions ...nats.Option) (*nats.Conn, error) {
+// NATSAuth is the broker login, separate from the replication protocol token.
+// Both fields are required.
+type NATSAuth struct {
+	User, Password string
+}
+
+// ValidateNATSAddress checks a comma-separated list of plaintext NATS seed URLs.
+// Credentials belong in NATSAuth, never in a seed URL.
+func ValidateNATSAddress(address string) error {
+	_, err := natsbroker.ParseAddresses(address)
+	return err
+}
+
+func connectNATS(ctx context.Context, address string, auth NATSAuth) (*nats.Conn, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(auth.User) == "" || auth.Password == "" {
+		return nil, errors.New("NATS replication requires a broker user and password")
+	}
+	servers, err := natsbroker.ParseAddresses(address)
+	if err != nil {
 		return nil, err
 	}
 	timeout := 5 * time.Second
@@ -50,17 +71,44 @@ func connectNATS(ctx context.Context, address string, tlsOptions ...nats.Option)
 	}
 	// A silent WAN partition must retire the shared cloud connection too;
 	// the broker client's two-minute default would delay new sessions.
-	options := []nats.Option{nats.Timeout(timeout), nats.NoReconnect(), nats.FlusherTimeout(10 * time.Second), nats.PingInterval(2 * time.Second), nats.MaxPingsOutstanding(2), nats.Name("confhub-replication")}
-	return nats.Connect(address, append(options, tlsOptions...)...)
+	options := []nats.Option{
+		nats.Timeout(timeout), nats.NoReconnect(),
+		nats.FlusherTimeout(10 * time.Second), nats.PingInterval(2 * time.Second), nats.MaxPingsOutstanding(2),
+		nats.Name("confhub-replication"), nats.UserInfo(auth.User, auth.Password),
+		// Replace nats.go's default stderr logging of arbitrary broker error text.
+		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}),
+		natsbroker.DialOption(ctx, servers),
+	}
+	nc, err := nats.Connect(servers, options...)
+	return nc, safeNATSError(err, "NATS replication broker connection failed")
+}
+
+// Only return fixed messages or known sentinels. Wrapped NATS errors and
+// unknown handshake errors can contain arbitrary broker text.
+func safeNATSError(err error, fallback string) error {
+	if err == nil {
+		return nil
+	}
+	for _, safe := range []error{
+		context.Canceled, context.DeadlineExceeded, natsbroker.ErrIncompatibleListener,
+		nats.ErrAuthorization, nats.ErrAuthExpired, nats.ErrAuthRevoked, nats.ErrPermissionViolation,
+		nats.ErrNoServers, nats.ErrNoResponders, nats.ErrTimeout, nats.ErrConnectionClosed,
+		nats.ErrDisconnected, nats.ErrBadSubscription, nats.ErrSlowConsumer,
+	} {
+		if errors.Is(err, safe) {
+			return safe
+		}
+	}
+	return errors.New(fallback)
 }
 func subscribe(nc *nats.Conn, input, output string, owns bool) (*natsConn, error) {
 	sub, err := nc.SubscribeSync(input)
 	if err != nil {
-		return nil, err
+		return nil, safeNATSError(err, "NATS replication subscription failed")
 	}
 	if err := sub.SetPendingLimits(16, 16*replication.MaxMessageBytes); err != nil {
 		sub.Unsubscribe()
-		return nil, err
+		return nil, safeNATSError(err, "NATS replication subscription setup failed")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	conn := &natsConn{nc: nc, sub: sub, output: output, owns: owns, lifetime: ctx, cancel: cancel, out: make(chan []byte, 8)}
@@ -112,7 +160,7 @@ func (n *natsConn) Recv(ctx context.Context) ([]byte, error) {
 	defer stop()
 	msg, err := n.sub.NextMsgWithContext(ctx)
 	if err != nil {
-		return nil, err
+		return nil, safeNATSError(err, "NATS replication receive failed")
 	}
 	if len(msg.Data) > replication.MaxMessageBytes {
 		return nil, errors.New("replication message too large")
@@ -132,13 +180,13 @@ func (n *natsConn) Close() error {
 
 // DialNATS creates a dedicated bidirectional session. Each edge has distinct
 // subjects: changes are not load-balanced between independent edge mirrors.
-func DialNATS(ctx context.Context, address, subject, token string, tlsOptions ...nats.Option) (replication.Conn, error) {
+func DialNATS(ctx context.Context, address, subject, token string, auth NATSAuth) (replication.Conn, error) {
 	if !ValidSubject(subject) {
 		return nil, errors.New("invalid NATS replication subject")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	nc, err := connectNATS(ctx, address, tlsOptions...)
+	nc, err := connectNATS(ctx, address, auth)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +233,7 @@ func openNATSSession(ctx context.Context, nc *nats.Conn, subject, token string) 
 	}
 	if err := nc.FlushWithContext(ctx); err != nil {
 		conn.Close()
-		return nil, err
+		return nil, safeNATSError(err, "NATS replication session setup failed")
 	}
 	raw, err := proto.Marshal(&wire.OpenRequest{Version: replication.ProtocolVersion, Session: session, Token: token})
 	if err != nil {
@@ -195,16 +243,18 @@ func openNATSSession(ctx context.Context, nc *nats.Conn, subject, token string) 
 	requestCtx, stop := context.WithTimeout(ctx, time.Second)
 	reply, err := nc.RequestWithContext(requestCtx, subject+".open", raw)
 	stop()
-	var response wire.OpenReply
-	if err == nil {
-		err = proto.Unmarshal(reply.Data, &response)
-	}
-	if err == nil && (response.Version != replication.ProtocolVersion || !response.Ok) {
-		err = errors.New("replication session denied")
-	}
 	if err != nil {
 		conn.Close()
-		return nil, err
+		return nil, safeNATSError(err, "NATS replication open request failed")
+	}
+	var response wire.OpenReply
+	if err := proto.Unmarshal(reply.Data, &response); err != nil {
+		conn.Close()
+		return nil, errors.New("invalid NATS replication open reply")
+	}
+	if response.Version != replication.ProtocolVersion || !response.Ok {
+		conn.Close()
+		return nil, errors.New("replication session denied")
 	}
 	return conn, nil
 }
@@ -212,11 +262,11 @@ func openNATSSession(ctx context.Context, nc *nats.Conn, subject, token string) 
 // ListenNATS accepts bounded sessions and runs the same handler as WebSocket.
 // The open request is load-balanced among cloud replicas; session traffic is not.
 // Broker permissions must restrict session subjects to trusted cloud/edge peers.
-func ListenNATS(ctx context.Context, address, subject, token string, handler func(context.Context, replication.Conn), tlsOptions ...nats.Option) error {
+func ListenNATS(ctx context.Context, address, subject, token string, handler func(context.Context, replication.Conn), auth NATSAuth) error {
 	if !ValidSubject(subject) || len(token) < 32 {
 		return errors.New("invalid NATS replication settings")
 	}
-	nc, err := connectNATS(ctx, address, tlsOptions...)
+	nc, err := connectNATS(ctx, address, auth)
 	if err != nil {
 		return err
 	}
@@ -290,14 +340,14 @@ func ListenNATS(ctx context.Context, address, subject, token string, handler fun
 		}()
 	})
 	if err != nil {
-		return err
+		return safeNATSError(err, "NATS replication listener subscription failed")
 	}
 	flushCtx, stopFlush := context.WithTimeout(ctx, 5*time.Second)
 	err = nc.FlushWithContext(flushCtx)
 	stopFlush()
 	if err != nil {
 		sub.Unsubscribe()
-		return err
+		return safeNATSError(err, "NATS replication listener setup failed")
 	}
 	for ctx.Err() == nil && nc.IsConnected() {
 		timer := time.NewTimer(250 * time.Millisecond)

@@ -19,7 +19,8 @@ x-app: &app
     CONFHUB_REPLICATION_TOKEN: ${CONFHUB_REPLICATION_TOKEN:?set CONFHUB_REPLICATION_TOKEN}
     CONFHUB_REPLICATION_USERS: ${CONFHUB_REPLICATION_USERS:-false}
     CONFHUB_REPLICATION_TRANSPORT: ${CONFHUB_REPLICATION_TRANSPORT:-websocket}
-    CONFHUB_REPLICATION_TLS_REQUIRED: ${CONFHUB_REPLICATION_TLS_REQUIRED:-false}
+    CONFHUB_REPLICATION_NATS_USER: ${CONFHUB_REPLICATION_NATS_USER:-}
+    CONFHUB_REPLICATION_NATS_PASSWORD: ${CONFHUB_REPLICATION_NATS_PASSWORD:-}
     CONFHUB_REPLICATION_URL: ${CONFHUB_CLOUD_REPLICATION_URL:-}
     CONFHUB_REPLICATION_SUBJECT: ${CONFHUB_REPLICATION_SUBJECT:-confhub.replication}
     CONFHUB_EVENT_RETENTION: ${CONFHUB_EVENT_RETENTION:-24h}
@@ -62,7 +63,17 @@ services:
   nats:
     image: registry.cn-hangzhou.aliyuncs.com/bodesi/nats:2.12.15-alpine-curl
     profiles: [nats]
-    command: ["--user", confhub, "--pass", "${CONFHUB_NATS_PASSWORD:?set CONFHUB_NATS_PASSWORD}"]
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        : "$${CONFHUB_REPLICATION_NATS_USER:?set CONFHUB_REPLICATION_NATS_USER}"
+        : "$${CONFHUB_REPLICATION_NATS_PASSWORD:?set CONFHUB_REPLICATION_NATS_PASSWORD}"
+        exec nats-server -c /etc/nats/confhub-replication.conf
+    environment:
+      CONFHUB_REPLICATION_NATS_USER: ${CONFHUB_REPLICATION_NATS_USER:-}
+      CONFHUB_REPLICATION_NATS_PASSWORD: ${CONFHUB_REPLICATION_NATS_PASSWORD:-}
+    volumes:
+      - ./nats.conf:/etc/nats/confhub-replication.conf:ro
     cpus: 0.5
     mem_limit: 256m
     memswap_limit: 256m

@@ -14,18 +14,11 @@ package clientnats
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"net/url"
-	"os"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -33,6 +26,7 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/vincent-vinf/confhub/internal/config"
+	"github.com/vincent-vinf/confhub/internal/natsbroker"
 )
 
 const (
@@ -60,8 +54,8 @@ var (
 )
 
 type Options struct {
-	URL, Subject              string
-	CAFile, CertFile, KeyFile string
+	URL, Subject   string
+	User, Password string
 }
 
 // Resolve returns the effective snapshot for a key. The subject already fixed
@@ -73,7 +67,8 @@ type Service struct {
 	// replyPrefix is the request prefix with its first two tokens swapped, so a
 	// reply can never be routed to another site's inbox space.
 	replyPrefix string
-	tls         *tls.Config
+	user        string
+	password    string
 	connection  atomic.Pointer[nats.Conn]
 }
 
@@ -94,39 +89,17 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	var servers []string
-	for _, address := range strings.Split(o.URL, ",") {
-		u, err := url.Parse(strings.TrimSpace(address))
-		if err != nil || u.Scheme != "tls" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(address, "#") || (u.Path != "" && u.Path != "/") || strings.HasSuffix(u.Host, ":") {
-			return nil, errors.New("business NATS URL must use tls:// without credentials, path or query")
-		}
-		port := u.Port()
-		if port == "" {
-			port = "4222"
-		}
-		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
-			return nil, errors.New("invalid business NATS URL port")
-		}
-		servers = append(servers, "tls://"+net.JoinHostPort(u.Hostname(), port))
-	}
-	if o.CAFile == "" || o.CertFile == "" || o.KeyFile == "" {
-		return nil, errors.New("business NATS requires a TLS CA, client certificate and client key")
-	}
-	pem, err := os.ReadFile(o.CAFile)
+	servers, err := natsbroker.ParseAddresses(o.URL)
 	if err != nil {
-		return nil, fmt.Errorf("read business NATS CA: %w", err)
+		return nil, err
 	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pem) {
-		return nil, errors.New("business NATS CA contains no PEM certificates")
+	if strings.TrimSpace(o.User) == "" || o.Password == "" {
+		return nil, errors.New("business NATS requires a user and password")
 	}
-	identity, err := tls.LoadX509KeyPair(o.CertFile, o.KeyFile)
-	if err != nil {
-		return nil, fmt.Errorf("load business NATS client identity: %w", err)
-	}
-	return &Service{servers: strings.Join(servers, ","), subject: o.Subject, replyPrefix: replyPrefix, tls: &tls.Config{
-		MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{identity},
-	}}, nil
+	return &Service{
+		servers: servers, subject: o.Subject, replyPrefix: replyPrefix,
+		user: o.User, password: o.Password,
+	}, nil
 }
 
 func (s *Service) Ready() bool {
@@ -144,7 +117,7 @@ func (s *Service) Run(ctx context.Context, resolve Resolve) {
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Warn("business NATS responder unavailable; retrying", "error", err)
+		slog.Warn("business NATS responder unavailable; retrying", "error", brokerErrorLabel(err))
 		select {
 		case <-ctx.Done():
 			return
@@ -153,15 +126,30 @@ func (s *Service) Run(ctx context.Context, resolve Resolve) {
 	}
 }
 
+// Do not log peer-supplied error text, which could contain credentials.
+func brokerErrorLabel(err error) string {
+	switch {
+	case errors.Is(err, nats.ErrAuthorization):
+		return "broker authentication denied"
+	case errors.Is(err, nats.ErrPermissionViolation):
+		return "broker ACL denied the operation"
+	case errors.Is(err, natsbroker.ErrIncompatibleListener):
+		return "broker listener must use plaintext password authentication"
+	default:
+		return "broker connection or protocol error"
+	}
+}
+
 func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	conn, err := nats.Connect(s.servers, nats.Secure(s.tls), nats.NoReconnect(), nats.Timeout(2*time.Second),
+	conn, err := nats.Connect(s.servers, nats.UserInfo(s.user, s.password), nats.NoReconnect(), nats.Timeout(2*time.Second),
 		nats.PingInterval(5*time.Second), nats.MaxPingsOutstanding(2), nats.Name("confhub-client-config"), nats.PermissionErrOnSubscribe(true),
+		natsbroker.DialOption(ctx, s.servers),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 			// A denied reply must not take down the shared responder. A
 			// denied queue subscription is returned by NextMsgWithContext.
-			slog.Warn("business NATS asynchronous error", "error", err)
+			slog.Warn("business NATS asynchronous error", "error", brokerErrorLabel(err))
 		}),
 	)
 	if err != nil {

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -336,7 +335,8 @@ func TestClientNATSReadsAreDecidedByTheBrokerACL(t *testing.T) {
 	// decided before the request reached this resolver.
 	check(config.Key{Namespace: "dev", Group: "apps", Name: "app"}, "dev")
 	check(config.Key{Namespace: "prod", Group: "apps", Name: "app"}, "prod")
-	if _, err := app.ClientNATSConfig(ctx, config.Key{Namespace: "prod", Group: "apps", Name: "missing"}, nil); !errors.Is(err, config.ErrNotFound) {
-		t.Fatalf("unknown configuration error = %v", err)
+	missing := config.Key{Namespace: "prod", Group: "apps", Name: "missing"}
+	if value, err := app.ClientNATSConfig(ctx, missing, nil); err != nil || !value.Deleted || value.Key != missing {
+		t.Fatalf("missing configuration should return a deletion snapshot: %+v, %v", value, err)
 	}
 }

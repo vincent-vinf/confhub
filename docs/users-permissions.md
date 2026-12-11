@@ -61,7 +61,7 @@ Content-Type: application/json
 
 `account` 是 `username` 的别名，两者都提供时必须相同；SDK 通常只设置其中一个。成功返回 `token`、`expires_in` 和 `username`。令牌为 HS256 JWT，带 `kind=client` 和 `auth_version`，有效期由 `CONFHUB_CLIENT_TOKEN_EXPIRY`（默认 1 小时）决定并带 ±10% 抖动；它不能访问 `/api/admin`。之后在 HTTP 请求和 WebSocket 握手带上 `Authorization: Bearer <token>`。
 
-NATS 不调用 HTTP 登录接口，也不在请求中传用户名、密码或令牌。Broker 的 mTLS 证书映射和 subject ACL 是 NATS 业务读取的唯一授权来源：证书映射到一个或多个配置分组，读取 subject 中的 namespace/group 必须落在 ACL 允许范围内。ConfHub 不再把 App 映射到本地用户，也不在 NATS 路径检查用户的启停状态或 `config.read` 授权；这些账号机制仍适用于 HTTP/WebSocket。NATS 未获 ACL 允许时由 Broker 拒绝（SDK 映射为 `unauthorized`/`forbidden`），服务端不再返回用户维度的 `unauthorized`/`forbidden`。
+NATS 不调用 HTTP 登录接口，也不在请求中传用户名、密码或令牌。Broker 的密码认证和 subject ACL 是 NATS 业务读取的唯一授权来源：Broker 用户的 ACL 对应一个或多个配置分组，读取 subject 中的 namespace/group 必须落在 ACL 允许范围内。ConfHub 不再把 App 映射到本地用户，也不在 NATS 路径检查用户的启停状态或 `config.read` 授权；这些账号机制仍适用于 HTTP/WebSocket。NATS 未获 ACL 允许时由 Broker 拒绝（SDK 映射为 `unauthorized`/`forbidden`），服务端不再返回用户维度的 `unauthorized`/`forbidden`。
 
 HTTP 的每次读取和每个 WebSocket 订阅都检查该用户当前快照的 `config.read` 授权；无权读取统一返回 403，不会返回配置内容。账号快照有约 5 秒进程内缓存，因此禁用账号、重置密码或修改授权通常在一个缓存周期内生效，无需重新登录。WebSocket 连接还会在令牌到期或账号 revision 变化时关闭，SDK 会重新登录并按新权限重建订阅。客户端令牌只证明密码已通过校验，不能替代 HTTPS：令牌和密码在明文 HTTP 上都会被窃听。
 

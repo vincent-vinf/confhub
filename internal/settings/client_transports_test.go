@@ -14,10 +14,19 @@ func TestClientTransportSwitches(t *testing.T) {
 	}
 	env["CONFHUB_CLIENT_HTTP"] = "false"
 	env["CONFHUB_CLIENT_NATS"] = "true"
-	env["CONFHUB_CLIENT_NATS_URL"] = "tls://broker:4222"
-	secure, err := Parse(nil, read)
-	if err != nil || secure.ClientHTTP || !secure.ClientNATS || secure.ClientNATSOptions.URL != "tls://broker:4222" || secure.ClientAuth != "required" {
-		t.Fatalf("unexpected NATS-only configuration: %t/%t/%s %v", secure.ClientHTTP, secure.ClientNATS, secure.ClientAuth, err)
+	env["CONFHUB_CLIENT_NATS_URL"] = "nats://broker:4222"
+	if _, err := Parse([]string{"migrate"}, read); err != nil {
+		t.Fatalf("schema migration should not require responder credentials: %v", err)
+	}
+	for _, key := range []string{"CONFHUB_CLIENT_NATS_USER", "CONFHUB_CLIENT_NATS_PASSWORD"} {
+		if _, err := Parse(nil, read); err == nil || !strings.Contains(err.Error(), key) {
+			t.Fatalf("expected missing %s", key)
+		}
+		env[key] = "test-" + key
+	}
+	configured, err := Parse(nil, read)
+	if err != nil || configured.ClientHTTP || !configured.ClientNATS || configured.ClientNATSOptions.URL != env["CONFHUB_CLIENT_NATS_URL"] || configured.ClientAuth != "required" || configured.ClientNATSOptions.User != env["CONFHUB_CLIENT_NATS_USER"] || configured.ClientNATSOptions.Password != env["CONFHUB_CLIENT_NATS_PASSWORD"] {
+		t.Fatal("unexpected NATS-only configuration")
 	}
 	if _, err := Parse([]string{"--client-nats=typo"}, read); err == nil {
 		t.Fatal("accepted an invalid transport switch")

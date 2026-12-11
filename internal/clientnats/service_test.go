@@ -2,11 +2,11 @@ package clientnats
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,32 +21,47 @@ const (
 	fixtureReply   = "confhub.reply.v2.edge-01.read.fleet.edge-01.abc123"
 	platformGroup  = "edge-01"
 	agentGroup     = "edge-01-agent"
+	sharedGroup    = "edge-shared"
+	responderUser  = "confhub-responder"
+	responderPass  = "fixture-responder"
+	platformPass   = "fixture-platform"
+	agentPass      = "fixture-agent"
 	exampleRequest = `{"op":"get","data_id":"edge.yaml","tags":{"env":"gray"}}`
 )
 
-func TestRequireMTLSOptions(t *testing.T) {
-	dir := t.TempDir()
-	ca := filepath.Join(dir, "ca.crt")
-	if err := os.WriteFile(ca, []byte("not a certificate"), 0o600); err != nil {
+func TestRequirePasswordOptions(t *testing.T) {
+	const secret = "fixture:p@ss word"
+	valid := Options{URL: "nats://broker, nats://[::1]:4223", Subject: fixtureSubject, User: "responder", Password: secret}
+	svc, err := New(valid)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if svc.servers != "nats://broker:4222,nats://[::1]:4223" || svc.Subject() != fixtureSubject || svc.password != secret {
+		t.Fatal("constructor changed credentials or did not normalize the broker list")
+	}
+	if got := brokerErrorLabel(errors.New("broker echoed " + secret)); got != "broker connection or protocol error" {
+		t.Fatal("broker error contains peer-supplied detail")
+	}
 	cases := []struct {
-		name    string
-		options Options
-		want    string
+		name string
+		edit func(*Options)
+		want string
 	}{
-		{"plaintext url", Options{URL: "nats://broker:4222", Subject: fixtureSubject, CAFile: ca, CertFile: ca, KeyFile: ca}, "tls://"},
-		{"credentials in url", Options{URL: "tls://user:pw@broker:4222", Subject: fixtureSubject, CAFile: ca, CertFile: ca, KeyFile: ca}, "without credentials"},
-		{"missing tls material", Options{URL: "tls://broker:4222", Subject: fixtureSubject}, "TLS CA"},
-		{"subject without site", Options{URL: "tls://broker:4222", Subject: "confhub"}, "confhub.client."},
-		{"subject in another namespace", Options{URL: "tls://broker:4222", Subject: "confhub.replication.v2"}, "confhub.client."},
-		{"wildcard subject", Options{URL: "tls://broker:4222", Subject: "confhub.client.v2.*"}, "invalid business NATS request subject"},
-		{"bad ca", Options{URL: "tls://broker:4222", Subject: fixtureSubject, CAFile: ca, CertFile: ca, KeyFile: ca}, "no PEM certificates"},
+		{"TLS URL", func(o *Options) { o.URL = "tls://broker:4222" }, "use nats://"},
+		{"credentials in URL", func(o *Options) { o.URL = "nats://user:embedded-secret@broker:4222" }, "without credentials"},
+		{"missing user", func(o *Options) { o.User = "" }, "requires a user and password"},
+		{"missing password", func(o *Options) { o.Password = "" }, "requires a user and password"},
+		{"subject in another namespace", func(o *Options) { o.Subject = "confhub.replication.v2" }, "confhub.client."},
+		{"wildcard subject", func(o *Options) { o.Subject = "confhub.client.v2.*" }, "invalid business NATS request subject"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := New(tc.options); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("got %v, want an error mentioning %q", err, tc.want)
+			o := valid
+			tc.edit(&o)
+			if _, err := New(o); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want an error mentioning %q", tc.want)
+			} else if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "embedded-secret") {
+				t.Fatal("validation error exposes a password")
 			}
 		})
 	}
@@ -246,17 +261,10 @@ func decodeEnvelope(t *testing.T, data []byte, status string) *config.Effective 
 	return got.Snapshot
 }
 
-// TestRealMTLSBroker runs against a broker that enforces the design: the site
-// identity may read its own group, the agent identity may read only the agent
-// group, and neither may receive another group's reply. It needs a broker plus
-// a certificate directory holding ca.crt, confhub.crt/key and, for the agent
-// checks, edge-01-agent.crt/key.
-func TestRealMTLSBroker(t *testing.T) {
-	address, dir := os.Getenv("CONFHUB_TEST_CLIENT_NATS_URL"), os.Getenv("CONFHUB_TEST_CLIENT_NATS_CERTS")
-	if address == "" || dir == "" {
-		t.Skip("set CONFHUB_TEST_CLIENT_NATS_URL and CONFHUB_TEST_CLIENT_NATS_CERTS")
-	}
-	options := Options{URL: address, Subject: fixtureSubject, CAFile: filepath.Join(dir, "ca.crt"), CertFile: filepath.Join(dir, "confhub.crt"), KeyFile: filepath.Join(dir, "confhub.key")}
+// TestRealPasswordBroker exercises v2 and broker ACLs without certificates.
+func TestRealPasswordBroker(t *testing.T) {
+	address := startPasswordBroker(t)
+	options := Options{URL: address, Subject: fixtureSubject, User: responderUser, Password: responderPass}
 	svc, err := New(options)
 	if err != nil {
 		t.Fatal(err)
@@ -289,17 +297,26 @@ func TestRealMTLSBroker(t *testing.T) {
 	if !svc.Ready() {
 		t.Fatal("responder did not become ready")
 	}
-	connect := func(role string, extra ...nats.Option) (*nats.Conn, error) {
-		pair, err := tlsPair(dir, role)
-		if err != nil {
-			return nil, err
+	connect := func(user, password string, extra ...nats.Option) (*nats.Conn, error) {
+		opts := append([]nats.Option{nats.NoReconnect(), nats.UserInfo(user, password)}, extra...)
+		return nats.Connect(address, opts...)
+	}
+	for _, identity := range [][2]string{{"", ""}, {options.User, "wrong-password"}, {options.User, agentPass}} {
+		if conn, err := connect(identity[0], identity[1]); !errors.Is(err, nats.ErrAuthorization) {
+			if conn != nil {
+				conn.Close()
+			}
+			t.Fatalf("want broker authorization failure, got %v", err)
 		}
-		roots, err := loadRoots(options.CAFile)
-		if err != nil {
-			return nil, err
-		}
-		options := append([]nats.Option{nats.NoReconnect(), nats.Secure(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pair}})}, extra...)
-		return nats.Connect(address, options...)
+	}
+	invalid := options
+	invalid.Password = "wrong-password"
+	unauthed, err := New(invalid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unauthed.serve(ctx, resolve); !errors.Is(err, nats.ErrAuthorization) || unauthed.Ready() {
+		t.Fatalf("want broker authorization failure and not ready, got %v", err)
 	}
 	read := func(conn *nats.Conn, namespace, group, name, reply string) (string, error) {
 		sub, err := conn.SubscribeSync(reply)
@@ -328,7 +345,7 @@ func TestRealMTLSBroker(t *testing.T) {
 		return envelope.Snapshot.Content, nil
 	}
 
-	platform, err := connect("confhub")
+	platform, err := connect(platformGroup, platformPass)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -338,57 +355,99 @@ func TestRealMTLSBroker(t *testing.T) {
 	if err != nil || got != group+":edge.yaml" {
 		t.Fatalf("site identity read = %q, %v", got, err)
 	}
-	// The responder must never answer a reply address outside the asked group.
-	if _, err := read(platform, "fleet", group, "edge.yaml", "confhub.reply.v2.edge-01.read.fleet."+agentGroup+".REQ1"); err == nil {
-		t.Fatal("responder answered a reply in another group")
+	if got, err := read(platform, "fleet", sharedGroup, "edge-redline-akf-strategy", "confhub.reply.v2.edge-01.read.fleet."+sharedGroup+".REQ1"); err != nil || got != sharedGroup+":edge-redline-akf-strategy" {
+		t.Fatalf("site identity read of shared configuration = %q, %v", got, err)
+	}
+	// The broker permits the site to receive either group's replies, but the
+	// responder must still reject a mailbox that differs from the request group.
+	if _, err := read(platform, "fleet", group, "edge.yaml", "confhub.reply.v2.edge-01.read.fleet."+sharedGroup+".REQ2"); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("want no response to a mailbox in a different group, got %v", err)
 	}
 
 	// nats.go accepts a denied subscription locally and reports the broker's
 	// rejection asynchronously, so the denial has to be observed, not returned.
 	violations := make(chan error, 4)
-	agent, err := connect("edge-01-agent", nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+	agent, err := connect(agentGroup, agentPass, nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 		select {
 		case violations <- err:
 		default:
 		}
 	}))
 	if err != nil {
-		t.Skipf("agent identity fixture missing: %v", err)
+		t.Fatal(err)
 	}
 	defer agent.Close()
 	if got, err := read(agent, "fleet", agentGroup, "agent.yaml", "confhub.reply.v2.edge-01.read.fleet."+agentGroup+".REQ2"); err != nil || got != agentGroup+":agent.yaml" {
 		t.Fatalf("agent read of its own group = %q, %v", got, err)
 	}
-	if _, err := read(agent, "fleet", group, "edge.yaml", "confhub.reply.v2.edge-01.read.fleet."+group+".REQ3"); err == nil {
-		t.Fatal("agent identity read a configuration group it was not granted")
+	if err := agent.PublishRequest(fixtureSubject+".read.fleet."+group, "confhub.reply.v2.edge-01.read.fleet."+agentGroup+".REQ3", []byte(exampleRequest)); err != nil {
+		t.Fatalf("unexpected local publish error: %v", err)
 	}
+	assertViolation := func(operation string) {
+		t.Helper()
+		select {
+		case err := <-violations:
+			if !strings.Contains(strings.ToLower(err.Error()), operation) {
+				t.Fatalf("want broker rejection for %s, got %v", operation, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("broker did not reject %s", operation)
+		}
+	}
+	assertViolation("publish")
 	if _, err := agent.SubscribeSync("confhub.reply.v2.edge-01.read.fleet." + group + ".SNOOP"); err != nil {
 		t.Fatalf("unexpected local subscription error: %v", err)
 	}
 	if err := agent.FlushWithContext(ctx); err != nil && !errors.Is(err, nats.ErrPermissionViolation) {
 		t.Fatalf("flush after a denied subscription: %v", err)
 	}
-	select {
-	case err := <-violations:
-		if !strings.Contains(strings.ToLower(err.Error()), "subscription") {
-			t.Fatalf("unexpected broker error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("broker accepted an agent subscription to the site reply space")
+	assertViolation("subscription")
+	if _, err := agent.SubscribeSync("_INBOX.forbidden"); err != nil {
+		t.Fatalf("unexpected local subscription error: %v", err)
 	}
-}
-func tlsPair(dir, role string) (tls.Certificate, error) {
-	return tls.LoadX509KeyPair(filepath.Join(dir, role+".crt"), filepath.Join(dir, role+".key"))
+	assertViolation("subscription")
+
+	// Re-establishing the subscription must use the same explicit credentials.
+	previous := svc.connection.Load()
+	previous.Close()
+	for (svc.connection.Load() == previous || !svc.Ready()) && ctx.Err() == nil {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !svc.Ready() {
+		t.Fatal("responder did not reconnect")
+	}
+	if got, err := read(platform, "fleet", group, "edge.yaml", "confhub.reply.v2.edge-01.read.fleet."+group+".REQ4"); err != nil || got != group+":edge.yaml" {
+		t.Fatalf("site identity read after reconnect = %q, %v", got, err)
+	}
 }
 
-func loadRoots(path string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path)
+func startPasswordBroker(t *testing.T) string {
+	t.Helper()
+	if address := os.Getenv("CONFHUB_TEST_CLIENT_NATS_URL"); address != "" {
+		return address
+	}
+	binary, err := exec.LookPath("nats-server")
 	if err != nil {
-		return nil, err
+		t.Skip("nats-server is not on PATH")
 	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(pem) {
-		return nil, errors.New("CA contains no PEM certificates")
+	dir := t.TempDir()
+	conf := filepath.Join("..", "..", "deploy", "nats-acl.conf.example")
+	cmd := exec.Command(binary, "-c", conf, "-a", "127.0.0.1", "-p", "-1", "--ports_file_dir", dir)
+	cmd.Env = append(os.Environ(), "NATS_RESPONDER_PASSWORD="+responderPass, "NATS_EDGE_PASSWORD="+platformPass, "NATS_AGENT_PASSWORD="+agentPass)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	return roots, nil
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	ports := filepath.Join(dir, fmt.Sprintf("%s_%d.ports", filepath.Base(binary), cmd.Process.Pid))
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		data, err := os.ReadFile(ports)
+		var info struct{ Nats []string }
+		if err == nil && json.Unmarshal(data, &info) == nil && len(info.Nats) != 0 {
+			return info.Nats[0]
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("password broker did not report its bound port")
+	return ""
 }

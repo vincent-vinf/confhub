@@ -3,7 +3,6 @@ package transport_test
 import (
 	"context"
 	"errors"
-	"os"
 	"testing"
 	"time"
 
@@ -16,19 +15,16 @@ import (
 )
 
 func TestNATSUsesVersionedProtobufHandshake(t *testing.T) {
-	address := os.Getenv("CONFHUB_TEST_NATS_URL")
-	if address == "" {
-		t.Skip("requires test broker")
-	}
+	address, auth := natsFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	subject, token := "confhub.protobuf."+uuid.NewString(), "replication-test-01234567890123456789"
 	done := make(chan error, 1)
 	go func() {
-		done <- transport.ListenNATS(ctx, address, subject, token, func(ctx context.Context, c replication.Conn) { <-ctx.Done() })
+		done <- transport.ListenNATS(ctx, address, subject, token, func(ctx context.Context, c replication.Conn) { <-ctx.Done() }, auth)
 	}()
 	defer func() { cancel(); <-done }()
-	nc, err := nats.Connect(address)
+	nc, err := nats.Connect(address, nats.UserInfo(auth.User, auth.Password))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +60,7 @@ func TestNATSUsesVersionedProtobufHandshake(t *testing.T) {
 			t.Fatal("invalid handshake accepted", &reply, err)
 		}
 	}
-	conn, err := transport.DialNATS(ctx, address, subject, token)
+	conn, err := transport.DialNATS(ctx, address, subject, token, auth)
 	if err != nil {
 		t.Fatal("production dialer cannot open protobuf session", err)
 	}

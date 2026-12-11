@@ -5,7 +5,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"testing"
 	"time"
 
@@ -22,10 +21,7 @@ func (w delayedWriter) Write(data []byte) (int, error) {
 }
 
 func TestNATSSendsWindowWithoutPerMessageBrokerRoundTrips(t *testing.T) {
-	address := os.Getenv("CONFHUB_TEST_NATS_URL")
-	if address == "" {
-		t.Skip("requires test broker")
-	}
+	address, auth := natsFixture(t)
 	broker, err := url.Parse(address)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +63,7 @@ func TestNATSSendsWindowWithoutPerMessageBrokerRoundTrips(t *testing.T) {
 				}
 				received <- struct{}{}
 			}
-		})
+		}, auth)
 	}()
 	defer func() { cancel(); <-listenerDone }()
 	proxied := *broker
@@ -75,7 +71,7 @@ func TestNATSSendsWindowWithoutPerMessageBrokerRoundTrips(t *testing.T) {
 	var conn replication.Conn
 	for {
 		dialCtx, stop := context.WithTimeout(ctx, time.Second)
-		conn, err = transport.DialNATS(dialCtx, proxied.String(), subject, token)
+		conn, err = transport.DialNATS(dialCtx, proxied.String(), subject, token, auth)
 		stop()
 		if err == nil {
 			break

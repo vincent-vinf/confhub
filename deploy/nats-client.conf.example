@@ -1,29 +1,11 @@
-# Business client NATS settings for one ConfHub site (env-file syntax).
-# Copy next to compose.nats.yaml or merge into .env. The broker ACL is the only
-# authority for these reads: one client certificate maps to one or more
-# configuration groups, and ConfHub does not map apps to users on this path.
-#
-# This channel is separate from Cloud/Edge replication; do not reuse its
-# account, certificate or subjects.
-
-# Turn on the business responder; HTTP client reads stay off unless requested.
+# Business responder configuration (env-file syntax).
+# Inject the responder's own password from a private environment source.
 CONFHUB_CLIENT_NATS=true
 CONFHUB_CLIENT_HTTP=false
-
-# One or more comma-separated tls:// broker URLs. Credentials, paths and query
-# strings are rejected; identity comes from the mTLS client certificate.
-CONFHUB_CLIENT_NATS_URL=tls://nats.example.internal:4222
-
-# The request prefix MUST carry the site, e.g. confhub.client.v2.edge-01.
-# A read is <subject>.read.<namespace>.<group>; replies are answered on
-# confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce>. There is no _INBOX
-# subject and the SDK subscribes to that exact reply subject.
+CONFHUB_CLIENT_NATS_URL=nats://nats.example.internal:4222
 CONFHUB_CLIENT_NATS_SUBJECT=confhub.client.v2.edge-01
-
-# Mounted read-only; container UID 10001 must be able to read the key.
-CONFHUB_CLIENT_NATS_CA_FILE=/run/confhub-nats/ca.crt
-CONFHUB_CLIENT_NATS_CERT_FILE=/run/confhub-nats/client.crt
-CONFHUB_CLIENT_NATS_KEY_FILE=/run/confhub-nats/client.key
+CONFHUB_CLIENT_NATS_USER=confhub-responder
+CONFHUB_CLIENT_NATS_PASSWORD=
 
 # Only affects HTTP/WebSocket, never NATS.
 CONFHUB_CLIENT_AUTH=required

@@ -209,6 +209,10 @@ class Environment:
         )
         self.env["CONFHUB_TEST_POSTGRES_DSN"] = self.dsn(self.port)
         self.env["CONFHUB_DSN"] = self.dsn(self.port)
+        self.env["CONFHUB_TEST_NATS_USER"] = "confhub-test-replication"
+        self.env["CONFHUB_TEST_NATS_PASSWORD"] = secrets.token_hex(32)
+        self.env["CONFHUB_REPLICATION_NATS_USER"] = self.env["CONFHUB_TEST_NATS_USER"]
+        self.env["CONFHUB_REPLICATION_NATS_PASSWORD"] = self.env["CONFHUB_TEST_NATS_PASSWORD"]
         subprocess.run(
             [
                 "docker",
@@ -224,8 +228,17 @@ class Environment:
                 "256m",
                 "-p",
                 "127.0.0.1::4222",
+                "--mount",
+                f"type=bind,src={ROOT / 'deploy/cloud/nats.conf'},dst=/etc/nats/confhub-replication.conf,readonly",
+                "-e",
+                "CONFHUB_REPLICATION_NATS_USER",
+                "-e",
+                "CONFHUB_REPLICATION_NATS_PASSWORD",
                 NATS_IMAGE,
+                "-c",
+                "/etc/nats/confhub-replication.conf",
             ],
+            env=self.env,
             check=True,
             stdout=subprocess.DEVNULL,
         )

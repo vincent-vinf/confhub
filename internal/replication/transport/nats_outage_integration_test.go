@@ -5,7 +5,6 @@ import (
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,10 +27,7 @@ func (w blackholeWriter) Write(p []byte) (int, error) {
 }
 
 func TestNATSListenerDetectsSilentNetworkOutage(t *testing.T) {
-	address := os.Getenv("CONFHUB_TEST_NATS_URL")
-	if address == "" {
-		t.Skip("set CONFHUB_TEST_NATS_URL for real broker integration")
-	}
+	address, auth := natsFixture(t)
 	broker, err := url.Parse(address)
 	if err != nil {
 		t.Fatal(err)
@@ -76,12 +72,12 @@ func TestNATSListenerDetectsSilentNetworkOutage(t *testing.T) {
 		listenerDone <- transport.ListenNATS(ctx, proxied.String(), subject, token, func(ctx context.Context, _ replication.Conn) {
 			accepted <- struct{}{}
 			<-ctx.Done()
-		})
+		}, auth)
 	}()
 	defer func() { cancel(); <-proxyDone }()
 	for {
 		dialCtx, stop := context.WithTimeout(ctx, time.Second)
-		conn, err := transport.DialNATS(dialCtx, address, subject, token)
+		conn, err := transport.DialNATS(dialCtx, address, subject, token, auth)
 		stop()
 		if err == nil {
 			defer conn.Close()

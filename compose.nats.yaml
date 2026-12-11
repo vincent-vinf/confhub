@@ -1,25 +1,17 @@
-# Overlay for standalone Compose with a dedicated strict mTLS business broker/account.
+# Overlay for standalone Compose with a dedicated password-authenticated business broker/account.
 x-nats: &nats
   environment:
     CONFHUB_CLIENT_HTTP: ${CONFHUB_CLIENT_HTTP:-false}
-    # The broker mTLS ACL is the only authority for business reads.
+    # The broker ACL is the only authority for business reads.
     # CONFHUB_CLIENT_AUTH only controls HTTP/WebSocket.
     CONFHUB_CLIENT_NATS: "true"
-    CONFHUB_CLIENT_NATS_URL: ${CONFHUB_CLIENT_NATS_URL:?set the TLS business NATS URLs}
+    CONFHUB_CLIENT_NATS_URL: ${CONFHUB_CLIENT_NATS_URL:?set CONFHUB_CLIENT_NATS_URL}
     # The prefix must carry the site, for example confhub.client.v2.edge-01;
     # SDKs append read.<namespace>.<group> and subscribe to the matching
     # confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce> reply subject.
     CONFHUB_CLIENT_NATS_SUBJECT: ${CONFHUB_CLIENT_NATS_SUBJECT:-confhub.client.v2}
-    CONFHUB_CLIENT_NATS_CA_FILE: /run/confhub-nats/ca.crt
-    CONFHUB_CLIENT_NATS_CERT_FILE: /run/confhub-nats/client.crt
-    CONFHUB_CLIENT_NATS_KEY_FILE: /run/confhub-nats/client.key
-  volumes:
-    - type: bind
-      source: ${CONFHUB_CLIENT_NATS_CERT_DIR:-./data/nats-confhub}
-      target: /run/confhub-nats
-      read_only: true
-      bind:
-        create_host_path: false
+    CONFHUB_CLIENT_NATS_USER: ${CONFHUB_CLIENT_NATS_USER:?set CONFHUB_CLIENT_NATS_USER}
+    CONFHUB_CLIENT_NATS_PASSWORD: ${CONFHUB_CLIENT_NATS_PASSWORD:?set CONFHUB_CLIENT_NATS_PASSWORD}
 services:
   app:
     <<: *nats

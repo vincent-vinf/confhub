@@ -5,8 +5,8 @@
 ## 同步云端用户
 
 1. 在 Cloud 和每个 Edge 备份数据库，使用新版本 `confhub migrate` 将 `schema 1` 升到 `schema 2`。云端和边缘都更新后，一起启用 `CONFHUB_REPLICATION_USERS=true`（默认关闭，保留未加密的既有部署）。
-2. 复制链路必须加密。WebSocket 使用 Cloud 的 HTTPS 监听器和 Edge 的 `wss://` URL（不能在代理上终止 TLS 后以明文转发此接口）。NATS 两端使用验证 TLS 的 broker 地址（`tls://` 或 `CONFHUB_REPLICATION_TLS_REQUIRED=true`），并限制复制 subject 与会话回复 inbox 的访问。NATS broker 是受信任的中间方；如果部署了多个 broker，LEAF 等所有 broker 间链路也必须用 mTLS，不要向不受控站点开放复制通道。
-3. 首个完整快照以 Cloud 用户为准，**替换 Edge 原有用户及授权（包括本地 admin）**。之后创建、修改权限、启用/禁用、改密和删除均在 Cloud 操作，由相同的复制游标驱动；用户表和对应游标一并提交。仅传输密码的 bcrypt 摘要，不同步 JWT 密钥、令牌、审计或 NATS 证书/subject ACL。现有 NATS App 映射如引用旧 Edge UUID，需改为 Cloud 用户 UUID。开启同步后，原有 Edge 会话需要重新登录。
+2. 用户复制只支持 verified WebSocket TLS：Cloud 启用 HTTPS，Edge 使用 `wss://` 并信任 Cloud 证书，不能经代理转为明文。密码模式的 NATS 不允许同步用户。
+3. 首个完整快照以 Cloud 用户为准，**替换 Edge 原有用户及授权（包括本地 admin）**。之后创建、修改权限、启用/禁用、改密和删除均在 Cloud 操作，由相同的复制游标驱动；用户表和对应游标一并提交。仅传输密码的 bcrypt 摘要，不同步 JWT 密钥、令牌、审计或 NATS 凭据/subject ACL。开启同步后，原有 Edge 会话需要重新登录。
 
 首次同步前 Edge 不接受旧本地账号；首次完成后，断云时仍使用最后同步的用户和配置。Cloud 的撤销在 Edge 应用新快照及本地鉴权缓存到期后生效；仅有 LEAF 链路连接并不代表撤销已传播。可检查 Edge `/api/edge/status` 的镜像游标与连接状态；没有初始用户快照时 `mirror.needs_users` 为 `true`。要求撤销即时生效的部署，不能让落后或离线的 Edge 继续对外提供读取。用户快照目前受 16 MiB 单记录上限约束；超限会导致携带用户快照的复制批次失败。大规模账号与授权数据不宜在未验证容量前启用。
 
@@ -70,17 +70,13 @@ flag 优先于环境变量，所有环境变量前缀为 `CONFHUB_`。常规数�
 | `--replication-url` | `REPLICATION_URL` | 边缘必填；NATS 模式云端也必填 |
 | `--replication-token` | `REPLICATION_TOKEN` | 云端/边缘必填，至少 32 字节 |
 | `--replication-subject` | `REPLICATION_SUBJECT` | `confhub.replication`，不能包含通配符 |
-| `--replication-tls-required` | `REPLICATION_TLS_REQUIRED` | `false`；设为 `true` 时，即使地址仍使用 `nats://` 也要求 TLS |
-| `--replication-tls-ca-file` | `REPLICATION_TLS_CA_FILE` | 可选，容器内的 PEM CA 文件；不设置时使用系统根证书 |
-| `--replication-tls-cert-file` / `--replication-tls-key-file` | `REPLICATION_TLS_CERT_FILE` / `REPLICATION_TLS_KEY_FILE` | 可选，Broker 启用客户端证书验证时成对设置 |
+| 无 | `REPLICATION_NATS_USER` / `REPLICATION_NATS_PASSWORD` | NATS 模式下 Cloud 和 Edge 分别从环境注入自己的 Broker 凭据，不接受凭据 flags |
 | `--replication-lease` | `REPLICATION_LEASE` | `30s`，至少 `3s` |
 | `--replication-standby-interval` | `REPLICATION_STANDBY_INTERVAL` | `5s`，必须为正数；备用实例检查/竞争同步租约的间隔 |
 
 本实例配置变更与云端复制水位检查共用 `CONFHUB_POLL_INTERVAL`，默认 `1s`；`CONFHUB_SYNC_FAILURE_TIMEOUT` 默认 `10s`。备用实例启动时立即检查租约，后续每次检查结束后等待 `CONFHUB_REPLICATION_STANDBY_INTERVAL`；取消可立即中断等待。主同步实例仍每隔租约时长的三分之一续租（默认 `10s`），云边会话仍每 `2s` 交换水位/收讫信息。正常情况下，云端发布到边缘客户端通知需等待云端和边缘各一次检查，约 `0～2s` 加传输与处理时间；备用检查默认 `5s` 可能在租约到期或释放后额外增加最多约 `5s` 接管等待。
 
-WebSocket 地址例：`wss://cloud.example/api/replication/watch`；NATS 支持用逗号分隔多个地址，例如 `tls://nats-1.example:4222,tls://nats-2.example:4222`。只要有一个 `tls://` 地址，或配置了 TLS CA、客户端证书对或强制 TLS 开关，**所有种子地址**都必须通过 TLS 及主机名验证，失败不会回退明文。旧的 `nats://` 部署不配置这些选项时行为不变，WebSocket 不受影响。
-
-私有 CA 部署在 Cloud 和 Edge 的每个 ConfHub 容器里只读挂载根证书，例如挂到 `/etc/confhub/nats/root-ca.crt`，并设置 `CONFHUB_REPLICATION_TLS_CA_FILE=/etc/confhub/nats/root-ca.crt`、`CONFHUB_REPLICATION_TLS_REQUIRED=true`。官方镜像以 UID `10001` 运行，只挂载公开 CA 文件，并确保该 UID 有读权限（例如公开 CA 文件为 `0644`）；如果配置客户端私钥，单独限制其读权限，不要随 CA 文件放宽。现有 Broker 用户名和密码可以保持不变；证书 SAN 须覆盖各 Broker 的拨号地址。云端/边缘的同步 token 必须一致，不能使用管理员 JWT 代替。生产跨网使用 TLS；NATS 配置 Broker 认证和 subject 权限，禁止未授权读取/发布会话 subject。示例的共享密码适合本地演示，生产应配置机器账号和权限。
+WebSocket 地址例：`wss://cloud.example/api/replication/watch`。密码模式 NATS 地址仅接受不含凭据的 `nats://`，可用逗号分隔多个 Broker。仅在可信隔离网络使用：Broker 身份未经验证，密码、同步 token 和配置均以明文传输。禁止匿名连接，使用独立的复制用户与 subject/inbox ACL；同步 token 必须在两端一致，不能用 Broker 密码或管理员 JWT 代替。
 
 边缘页面隐藏新建、批量修改、发布、回退、规则修改、组织管理、用户管理和密码修改入口，直接访问相应管理写接口也会被拒绝。边缘“本地版本”只展示当前全量版本和 beta，不展示或查询云端历史；目录从活动镜像中提取，不会显示已删除配置所在的遗留目录。灰度标签试算使用本地镜像，在线客户端只展示当前边缘共享数据库中的连接。
 
@@ -106,11 +102,12 @@ docker compose --env-file .env.cloud-edge -f deploy/edge/compose.yaml up -d
 
 ```dotenv
 CONFHUB_REPLICATION_TRANSPORT=nats
-CONFHUB_CLOUD_REPLICATION_URL=nats://confhub:REPLACE_NATS_PASSWORD@confhub-nats:4222
-CONFHUB_EDGE_REPLICATION_URL=nats://confhub:REPLACE_NATS_PASSWORD@confhub-nats:4222
+CONFHUB_CLOUD_REPLICATION_URL=nats://confhub-nats:4222
+CONFHUB_EDGE_REPLICATION_URL=nats://confhub-nats:4222
+CONFHUB_REPLICATION_NATS_USER=confhub-replication
 ```
 
-启动云端时再加 `--profile nats`。空数据库可自动初始化，已有 schema 1 请先备份并执行 `confhub migrate`。云端和边缘须使用 protobuf v2，旧 JSON v1 不能继续同步；启用用户同步时两端都须升级到支持该扩展的版本，普通业务 SDK 无需升级协议。同步 token 通过环境变量传入，不放在 URL 查询参数中。
+私下注入 `CONFHUB_REPLICATION_NATS_PASSWORD`（演示 Broker 共用此值；真实环境使用独立站点凭据）。启动云端时再加 `--profile nats`。空数据库可自动初始化，已有 schema 1 请先备份并执行 `confhub migrate`。云端和边缘须使用 protobuf v2，旧 JSON v1 不能继续同步；启用用户同步时两端都须升级到支持该扩展的版本，普通业务 SDK 无需升级协议。同步 token 通过环境变量传入，不放在 URL 查询参数中。
 
 ## 测试入口
 
@@ -129,6 +126,6 @@ CONFHUB_RUN_CLOUD_EDGE=1 CONFHUB_EDGE_TEST_IMAGE=confhub:dev \
 
 Go 测试程序自行创建两个隔离 Compose 项目、随机端口/凭据及网络，分别运行 WebSocket 和 NATS；结束删除自身的容器、卷与网络，不读取部署 `.env`。故障注入仅针对这些自建项目。测试中的 2 秒日志保留、3 秒租约用于快速验证故障恢复，生产默认值不受影响。
 
-手动运行数据库/协议测试时，通过 `CONFHUB_TEST_POSTGRES_DSN` 指定可创建隔离 schema 的 PostgreSQL，NATS 额外通过 `CONFHUB_TEST_NATS_URL` 指定测试 Broker。`make test-full` 会创建自己的 PostgreSQL 和 NATS，包含同步协议及存储集成测试；完整云边 Docker 故障测试使用独立的 `make test-cloud-edge`。
+手动运行数据库/协议测试时，通过 `CONFHUB_TEST_POSTGRES_DSN` 指定可创建隔离 schema 的 PostgreSQL，NATS 额外通过 `CONFHUB_TEST_NATS_URL`、`CONFHUB_TEST_NATS_USER`、`CONFHUB_TEST_NATS_PASSWORD` 指定测试 Broker 及凭据。`make test-full` 会创建自己的 PostgreSQL 和 NATS，包含同步协议及存储集成测试；完整云边 Docker 故障测试使用独立的 `make test-cloud-edge`。
 
 验证结果和范围见 [云边测试记录](cloud-edge-testing.md)。MySQL 提供迁移与 GORM 适配，按此前约定只运行 PostgreSQL 数据库集成测试；云边 WAN 时延与容量压测尚未进行。

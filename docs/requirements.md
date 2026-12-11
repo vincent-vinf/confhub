@@ -28,7 +28,7 @@
 - 配置采用 Namespace / Group / 配置名三级结构，参考 Nacos；一份配置是完整文本，以整份文本管理版本。
 - 只保证单份配置的原子发布；不提供多份配置同时生效的发布包。
 - 管理界面采用用户名密码登录，系统初始化时可以通过启动参数或环境变量传入默认 admin 密码。
-- HTTP/WebSocket 客户端配置读取在 standalone/cloud 默认要求账号认证，并按 namespace/group 授权过滤；可显式设为 `optional` 或 `off`。NATS 始终要求 Broker mTLS 证书映射与配置互信组 ACL，服务端将 App 映射到本地 ConfHub 用户 UUID 并检查读取授权，不传 ConfHub 凭据。NATS 请求最多 256 KiB，单条编码回复受 Broker 协商的 `max_payload` 限制，不分片；订阅默认每 2 秒轮询。管理操作仍需登录。
+- HTTP/WebSocket 客户端配置读取在 standalone/cloud 默认要求账号认证，并按 namespace/group 授权过滤；可显式设为 `optional` 或 `off`。NATS 始终要求 Broker 密码认证与配置互信组 ACL，不将 App 映射到本地 ConfHub 用户，不传 ConfHub 凭据。NATS 请求最多 256 KiB，单条编码回复受 Broker 协商的 `max_payload` 限制，不分片；订阅默认每 2 秒轮询。管理操作仍需登录。
 - 支持多用户，按 namespace/group 授予只读或读写权限，默认拒绝；系统管理员管理组织和用户，初始化 admin 不可禁用、删除或降级。在线客户端及标签查询单独授予全局查看权限。提供版本操作信息、结构化操作日志及持久化审计查询。
 - 首次初始化必须传入初始 admin 密码，初始化后可在管理界面修改密码。重启时不再用启动参数覆盖已保存的密码。
 - 最小高可用部署只强制依赖服务实例和数据库，不强制依赖 Redis、消息队列或其他协调组件。

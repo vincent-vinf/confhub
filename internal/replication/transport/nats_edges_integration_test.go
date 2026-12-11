@@ -2,7 +2,6 @@ package transport_test
 
 import (
 	"context"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -15,10 +14,7 @@ import (
 )
 
 func TestNATSIndependentEdgesBothReceiveSameCloudPublication(t *testing.T) {
-	address := os.Getenv("CONFHUB_TEST_NATS_URL")
-	if address == "" {
-		t.Skip("set CONFHUB_TEST_NATS_URL for real broker integration")
-	}
+	address, auth := natsFixture(t)
 	cloud := testutil.Store(t)
 	edges := []*storage.Store{testutil.Store(t), testutil.Store(t)}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -29,7 +25,7 @@ func TestNATSIndependentEdgesBothReceiveSameCloudPublication(t *testing.T) {
 	go func() {
 		listenerDone <- transport.ListenNATS(ctx, address, subject, token, func(ctx context.Context, c replication.Conn) {
 			_ = serve(ctx, c, cloud, 10*time.Millisecond)
-		})
+		}, auth)
 	}()
 	defer func() { cancel(); <-listenerDone }()
 	followers := make(chan error, 2)
@@ -37,7 +33,7 @@ func TestNATSIndependentEdgesBothReceiveSameCloudPublication(t *testing.T) {
 		var conn replication.Conn
 		for {
 			dialCtx, stop := context.WithTimeout(ctx, time.Second)
-			c, err := transport.DialNATS(dialCtx, address, subject, token)
+			c, err := transport.DialNATS(dialCtx, address, subject, token, auth)
 			stop()
 			if err == nil {
 				conn = c
