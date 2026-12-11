@@ -67,7 +67,7 @@ docker compose --profile ha up -d --build
 
 Compose 自动读取根目录 `.env`，并将其中的应用参数传入各实例；已导出的同名环境变量优先于 `.env` 中用于 Compose 插值的值。数据库类型和 DSN 由所选 Compose 文件生成。真实 `.env` 已被 Git 和 Docker 构建上下文忽略，只提交 `.env.example`。
 
-如需启用控制台 HTTPS，叠加 `-f compose.yaml -f compose.https.yaml`；如需只允许 NATS mTLS 客户端读配置，再叠加 `-f compose.nats.yaml`。先按[部署指南](docs/client-transport-security.md)配置专用业务 Broker/账号、严格 ACL、证书和 `CONFHUB_CLIENT_NATS_ACCOUNTS`。此通道与 Cloud/Edge NATS 复制隔离。
+如需启用控制台 HTTPS，叠加 `-f compose.yaml -f compose.https.yaml`；如需只允许 NATS mTLS 客户端读配置，再叠加 `-f compose.nats.yaml`。先按[部署指南](docs/client-transport-security.md)配置专用业务 Broker 账号、按配置分组授权的严格 ACL 和证书。此通道与 Cloud/Edge NATS 复制隔离。
 
 默认每个应用容器限制 1 vCPU/1 GiB，数据库限制 1 vCPU/2 GiB，Go 内存软目标为 768 MiB；可通过 `.env` 的 `CONFHUB_APP_CPUS/APP_MEMORY/APP_GO_MEMORY/DB_CPUS/DB_MEMORY` 调整，重建容器后生效。
 

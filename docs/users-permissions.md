@@ -1,6 +1,6 @@
 # 多用户与管理权限
 
-权限覆盖控制台、`/api/admin` 管理 API 以及客户端配置读取。HTTP/WebSocket 和 NATS 都使用与本控制台相同的用户、启停状态和授权；没有单独的应用账号或角色体系。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket 是否允许匿名；NATS 始终要求证书映射和读取授权。
+权限覆盖控制台、`/api/admin` 管理 API 以及客户端配置读取。HTTP/WebSocket 使用与本控制台相同的用户、启停状态和授权，没有单独的应用账号或角色体系；NATS 业务读取改由 Broker 的证书映射和 subject ACL 授权，不经过这些账号。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket 是否允许匿名；NATS 始终要求证书映射和 ACL 读取授权。
 
 ## 授权模型
 
@@ -61,13 +61,13 @@ Content-Type: application/json
 
 `account` 是 `username` 的别名，两者都提供时必须相同；SDK 通常只设置其中一个。成功返回 `token`、`expires_in` 和 `username`。令牌为 HS256 JWT，带 `kind=client` 和 `auth_version`，有效期由 `CONFHUB_CLIENT_TOKEN_EXPIRY`（默认 1 小时）决定并带 ±10% 抖动；它不能访问 `/api/admin`。之后在 HTTP 请求和 WebSocket 握手带上 `Authorization: Bearer <token>`。
 
-NATS 不调用 HTTP 登录接口，也不在请求中传用户名、密码或令牌。Broker 的 mTLS 证书映射和 subject ACL 将客户端限制在其 App（配置互信组）；ConfHub 通过 `CONFHUB_CLIENT_NATS_ACCOUNTS` 将 App 映射到稳定用户 UUID，再检查该用户的启停状态和目标 `config.read` 授权。无有效用户身份返回 `unauthorized`，无权限返回 `forbidden`。
+NATS 不调用 HTTP 登录接口，也不在请求中传用户名、密码或令牌。Broker 的 mTLS 证书映射和 subject ACL 是 NATS 业务读取的唯一授权来源：证书映射到一个或多个配置分组，读取 subject 中的 namespace/group 必须落在 ACL 允许范围内。ConfHub 不再把 App 映射到本地用户，也不在 NATS 路径检查用户的启停状态或 `config.read` 授权；这些账号机制仍适用于 HTTP/WebSocket。NATS 未获 ACL 允许时由 Broker 拒绝（SDK 映射为 `unauthorized`/`forbidden`），服务端不再返回用户维度的 `unauthorized`/`forbidden`。
 
-每次读取和每个 WebSocket 订阅都检查该用户当前快照的 `config.read` 授权；无权读取统一返回 403，不会返回配置内容。账号快照有约 5 秒进程内缓存，因此禁用账号、重置密码或修改授权通常在一个缓存周期内生效，无需重新登录。WebSocket 连接还会在令牌到期或账号 revision 变化时关闭，SDK 会重新登录并按新权限重建订阅。客户端令牌只证明密码已通过校验，不能替代 HTTPS：令牌和密码在明文 HTTP 上都会被窃听。
+HTTP 的每次读取和每个 WebSocket 订阅都检查该用户当前快照的 `config.read` 授权；无权读取统一返回 403，不会返回配置内容。账号快照有约 5 秒进程内缓存，因此禁用账号、重置密码或修改授权通常在一个缓存周期内生效，无需重新登录。WebSocket 连接还会在令牌到期或账号 revision 变化时关闭，SDK 会重新登录并按新权限重建订阅。客户端令牌只证明密码已通过校验，不能替代 HTTPS：令牌和密码在明文 HTTP 上都会被窃听。
 
 客户端读取不提供管理端的 namespace/group/配置列表接口；应用必须知道自己要读取的键，或通过自身配置获得这些键。SDK 的本地磁盘缓存可能保存此前已授权的快照；服务器不可达时会按既有缓存语义离线读取，若这不符合要求，请不要启用 `CacheDir`/`cache_dir`。
 
-边缘模式（`CONFHUB_ROLE=edge`）始终禁止管理写入。Cloud 和所有 Edge 同时设置 `CONFHUB_REPLICATION_USERS=true` 后，Cloud 是唯一的账号写入端。Edge 使用云端同步的 UUID、用户名、密码摘要、启停状态、修订和授权做本地认证与授权，不需要预置用户。NATS 仍需在各站点配置证书 ACL 和 `CONFHUB_CLIENT_NATS_ACCOUNTS`，但映射统一指向 Cloud 的用户 UUID。JWT 签名密钥不参与同步，各站点分别签发会话。
+边缘模式（`CONFHUB_ROLE=edge`）始终禁止管理写入。Cloud 和所有 Edge 同时设置 `CONFHUB_REPLICATION_USERS=true` 后，Cloud 是唯一的账号写入端。Edge 使用云端同步的 UUID、用户名、密码摘要、启停状态、修订和授权做本地认证与授权，不需要预置用户。这些账号与授权只影响 HTTP/WebSocket；NATS 在各站点由独立的证书映射和分组 subject ACL 授权，不随用户同步变化。JWT 签名密钥不参与同步，各站点分别签发会话。
 
 启用用户同步时，Edge 的 HTTP/WebSocket 客户端认证默认 `required`；显式 `optional` 或 `off` 仍允许匿名，不能依赖用户权限阻止匿名访问。首次用户快照前 Edge 不接受旧的本地凭据。快照完成后，短暂断连仍按最后同步的权限服务，因此 Cloud 的禁用/撤权须等边缘重新同步（客户端授权还有约 5 秒的进程内缓存），不是全站即时撤销。未启用同步时，Edge 保留原有本地账号及默认 `optional`。安全与升级步骤见 [云边部署](cloud-edge.md#同步云端用户)。
 

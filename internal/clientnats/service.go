@@ -1,5 +1,14 @@
 // Package clientnats serves business configuration reads over NATS. It does
 // not share a subject or a connection with cloud-edge replication.
+//
+// Requests carry the configuration group in the subject, so the broker ACL is
+// the only authority for who may read which group:
+//
+//	confhub.client.v2.<site>.read.<namespace>.<group>
+//	confhub.reply.v2.<site>.read.<namespace>.<group>.<request>
+//
+// The body names the configuration inside that group and cannot move the read
+// to another one.
 package clientnats
 
 import (
@@ -22,16 +31,17 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/vincent-vinf/confhub/internal/config"
 )
 
 const (
-	DefaultSubject = "confhub.client.v1.get"
+	// DefaultSubject is the request prefix; a deployment appends no site of its
+	// own, so the configured value carries it: confhub.client.v2.<site>.
+	DefaultSubject = "confhub.client.v2"
+	requestToken   = "read"
 	// Replies are bounded only by the broker's negotiated max_payload.
 	maxRequest    = 256 << 10 // permits a full set of JSON-escaped tags
-	inboxBase     = "_INBOX.confhub."
 	parallelReads = 8
 	// A digest request stays small enough for one datagram and one worker slot.
 	maxDigestKeys = 64
@@ -39,10 +49,10 @@ const (
 
 var (
 	requestSubject = regexp.MustCompile(`^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$`)
-	appToken       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
-	// Native Go/Python requests append two literal tokens. The Go old request
-	// style appends one; both are valid reply shapes under the app inbox.
-	replySuffix = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?$`)
+	// A namespace or group has to survive as exactly one subject token, so the
+	// grammar is NATS' own and no escaping layer is needed.
+	keyToken   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	replyToken = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}(\.[A-Za-z0-9_-]{1,64})?$`)
 	// ErrUnauthorized and ErrForbidden distinguish an unavailable identity or
 	// a denied grant from temporary storage/transport failures.
 	ErrUnauthorized = errors.New("client authentication required")
@@ -52,53 +62,37 @@ var (
 type Options struct {
 	URL, Subject              string
 	CAFile, CertFile, KeyFile string
-	// Accounts binds each broker-ACL-protected application token to a local
-	// ConfHub user ID, encoded as a comma-separated list of app:UUID entries.
-	Accounts string
 }
 
-// Resolve authorizes the configured user ID and returns its effective snapshot.
-// A caller cannot select this user ID in the request body.
-type Resolve func(context.Context, config.Key, map[string]string, string) (config.Effective, error)
+// Resolve returns the effective snapshot for a key. The subject already fixed
+// the namespace and group, so the caller cannot widen the read.
+type Resolve func(context.Context, config.Key, map[string]string) (config.Effective, error)
 
 type Service struct {
 	servers, subject string
-	tls              *tls.Config
-	accounts         map[string]string
-	connection       atomic.Pointer[nats.Conn]
+	// replyPrefix is the request prefix with its first two tokens swapped, so a
+	// reply can never be routed to another site's inbox space.
+	replyPrefix string
+	tls         *tls.Config
+	connection  atomic.Pointer[nats.Conn]
 }
 
-func parseAccounts(raw string) (map[string]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, errors.New("business NATS requires client-nats-accounts (app:UUID[,app:UUID])")
+// replyPrefixFor derives confhub.reply.<rest> from confhub.client.<rest>.
+func replyPrefixFor(subject string) (string, error) {
+	rest, ok := strings.CutPrefix(subject, "confhub.client")
+	if !ok {
+		return "", errors.New(`business NATS request subject must start with "confhub.client."`)
 	}
-	accounts := make(map[string]string)
-	for _, entry := range strings.Split(raw, ",") {
-		app, user, _ := strings.Cut(strings.TrimSpace(entry), ":")
-		id, err := uuid.Parse(user)
-		if !appToken.MatchString(app) || err != nil || id == uuid.Nil || id.String() != user {
-			return nil, errors.New("invalid business NATS account binding; expected app:UUID")
-		}
-		if _, duplicate := accounts[app]; duplicate {
-			return nil, fmt.Errorf("duplicate business NATS account binding for %q", app)
-		}
-		accounts[app] = user
-	}
-	return accounts, nil
-}
-
-func replyApp(subject, prefix, reply string) (string, bool) {
-	app, ok := strings.CutPrefix(subject, prefix)
-	if !ok || !appToken.MatchString(app) || len(reply) > 192 {
-		return "", false
-	}
-	suffix, ok := strings.CutPrefix(reply, inboxBase+app+".")
-	return app, ok && replySuffix.MatchString(suffix)
+	return "confhub.reply" + rest, nil
 }
 
 func New(o Options) (*Service, error) {
 	if !requestSubject.MatchString(o.Subject) || len(o.Subject) > 128 || strings.HasPrefix(o.Subject, "_INBOX.") {
 		return nil, errors.New("invalid business NATS request subject")
+	}
+	replyPrefix, err := replyPrefixFor(o.Subject)
+	if err != nil {
+		return nil, err
 	}
 	var servers []string
 	for _, address := range strings.Split(o.URL, ",") {
@@ -118,10 +112,6 @@ func New(o Options) (*Service, error) {
 	if o.CAFile == "" || o.CertFile == "" || o.KeyFile == "" {
 		return nil, errors.New("business NATS requires a TLS CA, client certificate and client key")
 	}
-	accounts, err := parseAccounts(o.Accounts)
-	if err != nil {
-		return nil, err
-	}
 	pem, err := os.ReadFile(o.CAFile)
 	if err != nil {
 		return nil, fmt.Errorf("read business NATS CA: %w", err)
@@ -134,7 +124,7 @@ func New(o Options) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load business NATS client identity: %w", err)
 	}
-	return &Service{servers: strings.Join(servers, ","), subject: o.Subject, accounts: accounts, tls: &tls.Config{
+	return &Service{servers: strings.Join(servers, ","), subject: o.Subject, replyPrefix: replyPrefix, tls: &tls.Config{
 		MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{identity},
 	}}, nil
 }
@@ -143,6 +133,10 @@ func (s *Service) Ready() bool {
 	conn := s.connection.Load()
 	return conn != nil && conn.IsConnected()
 }
+
+// Subject reports the configured request prefix, which the installer and the
+// acceptance probe both need to agree on.
+func (s *Service) Subject() string { return s.subject }
 
 func (s *Service) Run(ctx context.Context, resolve Resolve) {
 	for ctx.Err() == nil {
@@ -174,9 +168,11 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 		return err
 	}
 	defer conn.Close()
-	// Every service instance for this environment shares one queue group.
-	requestPrefix := s.subject + "."
-	sub, err := conn.QueueSubscribeSync(requestPrefix+"*", "confhub-client-config")
+	// Every service instance for this environment shares one queue group. The
+	// subscription covers exactly <namespace>.<group> below the read token, so a
+	// request can never name a second group in its body.
+	requestPrefix := s.subject + "." + requestToken + "."
+	sub, err := conn.QueueSubscribeSync(requestPrefix+"*.*", "confhub-client-config")
 	if err != nil {
 		return err
 	}
@@ -197,32 +193,18 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 	var jobs sync.WaitGroup
 	defer func() { cancel(); jobs.Wait() }()
 	slots := make(chan struct{}, parallelReads)
-	// A digest subscription keeps polling cheap: clients ask for the revision of
-	// their watched keys and only read the ones that moved. A broker ACL that
-	// predates the subject must not take the read responder down with it.
-	digestSub, err := conn.QueueSubscribeSync(s.subject+".digest.*", "confhub-client-config")
-	if err != nil {
-		slog.Warn("business NATS digest responder unavailable; clients fall back to per-key reads", "error", err)
-		digestSub = nil
-	} else if err := digestSub.SetPendingLimits(128, 4<<20); err != nil {
-		return err
-	}
-	errs := make(chan error, 2)
-	serve := func(sub *nats.Subscription, prefix string, handler func(context.Context, *nats.Msg, string, Resolve, int64, func(string, []byte) error)) {
+	serve := func() error {
 		for {
 			msg, err := sub.NextMsgWithContext(ctx)
 			if err != nil {
-				errs <- err
-				return
+				return err
 			}
-			app, ok := replyApp(msg.Subject, prefix, msg.Reply)
+			namespace, group, ok := readSubject(msg.Subject, requestPrefix)
 			if !ok {
-				continue // Never reply outside the app authorized to publish this request.
-			}
-			userID := s.accounts[app]
-			if userID == "" {
-				publishStatus(conn.Publish, msg.Reply, "unauthorized")
 				continue
+			}
+			if !s.replyAllowed(msg.Reply, namespace, group) {
+				continue // Never reply outside the group that was asked for.
 			}
 			// Wait for a worker slot instead of shedding the request. Bursts must
 			// not fail while other instances still have capacity; the subscription
@@ -231,23 +213,43 @@ func (s *Service) serve(ctx context.Context, resolve Resolve) error {
 			case slots <- struct{}{}:
 				jobs.Go(func() {
 					defer func() { <-slots }()
-					request, cancel := context.WithTimeout(ctx, 2*time.Second)
+					reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 					defer cancel()
-					handler(request, msg, userID, resolve, conn.MaxPayload(), conn.Publish)
+					respond(reqCtx, msg, namespace, group, resolve, conn.MaxPayload(), conn.Publish)
 				})
 			case <-ctx.Done():
-				errs <- ctx.Err()
-				return
+				return ctx.Err()
 			}
 		}
 	}
-	jobs.Go(func() { serve(sub, requestPrefix, respond) })
-	if digestSub != nil {
-		jobs.Go(func() { serve(digestSub, s.subject+".digest.", respondDigest) })
-	}
-	err = <-errs
-	cancel()
+	err = serve()
 	return err
+}
+
+// readSubject splits "<prefix><namespace>.<group>" and rejects anything that
+// cannot be exactly those two tokens.
+func readSubject(subject, prefix string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(subject, prefix)
+	if !ok {
+		return "", "", false
+	}
+	namespace, group, ok := strings.Cut(rest, ".")
+	if !ok || !keyToken.MatchString(namespace) || !keyToken.MatchString(group) {
+		return "", "", false
+	}
+	return namespace, group, true
+}
+
+// replyAllowed requires the reply to live in this site's reply prefix for the
+// requested namespace and group, so a client cannot hand the responder a
+// mailbox it is not entitled to read.
+func (s *Service) replyAllowed(reply, namespace, group string) bool {
+	if len(reply) > 192 {
+		return false
+	}
+	prefix := s.replyPrefix + "." + requestToken + "." + namespace + "." + group + "."
+	token, ok := strings.CutPrefix(reply, prefix)
+	return ok && replyToken.MatchString(token)
 }
 
 type response struct {
@@ -260,23 +262,59 @@ func publishStatus(publish func(string, []byte) error, reply, status string) {
 	_ = publish(reply, []byte(`{"status":"`+status+`"}`))
 }
 
-func respond(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
-	var request struct {
-		Key  config.Key        `json:"key"`
-		Tags map[string]string `json:"tags"`
+// request is the shared body for both operations. The namespace and group are
+// absent on purpose: they come from the subject.
+type request struct {
+	Op      string            `json:"op"`
+	DataID  string            `json:"data_id"`
+	DataIDs []string          `json:"data_ids"`
+	Tags    map[string]string `json:"tags"`
+}
+
+func decodeRequest(data []byte) (request, bool) {
+	var body request
+	if len(data) > maxRequest {
+		return request{}, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&body) != nil || decoder.Decode(new(any)) != io.EOF {
+		return request{}, false
+	}
+	switch body.Op {
+	case "get":
+		if body.DataIDs != nil {
+			return request{}, false
+		}
+	case "digest":
+		if body.DataID != "" || len(body.DataIDs) == 0 || len(body.DataIDs) > maxDigestKeys {
+			return request{}, false
+		}
+	default:
+		return request{}, false
+	}
+	return body, true
+}
+
+// respond decodes one request and routes it by operation. The namespace and
+// group always come from the subject.
+func respond(ctx context.Context, msg *nats.Msg, namespace, group string, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
+	body, ok := decodeRequest(msg.Data)
+	if !ok {
+		publishStatus(publish, msg.Reply, "bad_request")
+		return
+	}
+	if body.Op == "digest" {
+		respondDigest(ctx, msg, body, namespace, group, resolve, brokerMax, publish)
+		return
 	}
 	fail := func(status string) { publishStatus(publish, msg.Reply, status) }
-	if len(msg.Data) > maxRequest {
+	key := config.Key{Namespace: namespace, Group: group, Name: body.DataID}
+	if key.Validate() != nil {
 		fail("bad_request")
 		return
 	}
-	decoder := json.NewDecoder(bytes.NewReader(msg.Data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || request.Key.Validate() != nil {
-		fail("bad_request")
-		return
-	}
-	value, err := resolve(ctx, request.Key, request.Tags, userID)
+	value, err := resolve(ctx, key, body.Tags)
 	switch {
 	case errors.Is(err, ErrUnauthorized):
 		fail("unauthorized")
@@ -286,19 +324,14 @@ func respond(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve,
 		fail("bad_request")
 	case err != nil || ctx.Err() != nil:
 		fail("unavailable")
+	case int64(len(value.Content)) >= brokerMax && brokerMax > 0:
+		fail("too_large")
 	default:
-		// This also avoids marshalling content that cannot fit in the broker's
-		// negotiated max_payload, without allocating another large buffer for it.
-		limit := brokerMax
-		if int64(len(value.Content)) >= limit {
-			fail("too_large")
-			return
-		}
 		payload, err := json.Marshal(response{Status: "ok", Snapshot: &value})
 		switch {
 		case err != nil:
 			fail("unavailable")
-		case int64(len(payload)) > limit:
+		case brokerMax > 0 && int64(len(payload)) > brokerMax:
 			fail("too_large")
 		default:
 			_ = publish(msg.Reply, payload)
@@ -306,13 +339,8 @@ func respond(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve,
 	}
 }
 
-// A digest request carries the keys one client watches plus the tags it reads
-// with, so the revision it gets back is the revision its own Get would return.
-type digestRequest struct {
-	Keys []config.Key      `json:"keys"`
-	Tags map[string]string `json:"tags,omitempty"`
-}
-
+// A digest request names the configurations of one group and returns only their
+// revisions, so a poll does not transfer content.
 type digestEntry struct {
 	Sequence int64  `json:"sequence"`
 	Revision int64  `json:"revision"`
@@ -327,29 +355,21 @@ type digestResponse struct {
 
 // respondDigest answers with metadata only: the content stays on the server
 // until a revision actually moved. Authorization is the same as a full read,
-// and one denial fails the whole request instead of hiding a partial answer.
-func respondDigest(ctx context.Context, msg *nats.Msg, userID string, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
+// because both operations travel on the group subject.
+func respondDigest(ctx context.Context, msg *nats.Msg, body request, namespace, group string, resolve Resolve, brokerMax int64, publish func(string, []byte) error) {
 	fail := func(status string) { publishStatus(publish, msg.Reply, status) }
-	if len(msg.Data) > maxRequest {
-		fail("bad_request")
-		return
-	}
-	var request digestRequest
-	decoder := json.NewDecoder(bytes.NewReader(msg.Data))
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&request) != nil || decoder.Decode(new(any)) != io.EOF || len(request.Keys) == 0 || len(request.Keys) > maxDigestKeys {
-		fail("bad_request")
-		return
-	}
-	for _, key := range request.Keys {
+	keys := make([]config.Key, 0, len(body.DataIDs))
+	for _, name := range body.DataIDs {
+		key := config.Key{Namespace: namespace, Group: group, Name: name}
 		if key.Validate() != nil {
 			fail("bad_request")
 			return
 		}
+		keys = append(keys, key)
 	}
-	entries := make([]digestEntry, 0, len(request.Keys))
-	for _, key := range request.Keys {
-		value, err := resolve(ctx, key, request.Tags, userID)
+	entries := make([]digestEntry, 0, len(keys))
+	for _, key := range keys {
+		value, err := resolve(ctx, key, body.Tags)
 		switch {
 		case errors.Is(err, ErrUnauthorized):
 			fail("unauthorized")
@@ -367,7 +387,7 @@ func respondDigest(ctx context.Context, msg *nats.Msg, userID string, resolve Re
 		entries = append(entries, digestEntry{Sequence: value.Sequence, Revision: value.Revision, ID: value.ID, Deleted: value.Deleted})
 	}
 	payload, err := json.Marshal(digestResponse{Status: "ok", Entries: entries})
-	if err != nil || int64(len(payload)) > brokerMax {
+	if err != nil || (brokerMax > 0 && int64(len(payload)) > brokerMax) {
 		fail("unavailable")
 		return
 	}

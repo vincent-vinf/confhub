@@ -16,7 +16,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/websocket"
 
-	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/config"
 	"github.com/vincent-vinf/confhub/internal/replication"
 	"github.com/vincent-vinf/confhub/internal/server"
@@ -302,7 +301,10 @@ func TestClientPermissionsApplyToWebSocketSubscriptions(t *testing.T) {
 	}
 }
 
-func TestClientNATSUsesMappedAccountAndGrants(t *testing.T) {
+// The request subject fixes the namespace and group, so the broker ACL is the
+// only authority for NATS reads. Account grants still govern HTTP and
+// websocket clients; this test pins that the two paths stay separate.
+func TestClientNATSReadsAreDecidedByTheBrokerACL(t *testing.T) {
 	store := testutil.Store(t)
 	ctx := context.Background()
 	for _, namespace := range []string{"dev", "prod"} {
@@ -316,39 +318,25 @@ func TestClientNATSUsesMappedAccountAndGrants(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	reader, err := store.CreateUser(ctx, "reader", "reader-password", storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "dev", Group: "apps", Access: "read"}}})
-	if err != nil {
+	if _, err := store.CreateUser(ctx, "reader", "reader-password", storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "dev", Group: "apps", Access: "read"}}}); err != nil {
 		t.Fatal(err)
 	}
 	app, err := server.New(store, nil, server.Options{JWTSecret: clientAuthSecret, JWTExpiry: time.Hour, ClientAuth: server.ClientAuthOff, ClientUserCacheTTL: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dev := config.Key{Namespace: "dev", Group: "apps", Name: "app"}
-	prod := config.Key{Namespace: "prod", Group: "apps", Name: "app"}
-	check := func(key config.Key, userID, content string, wantErr error) {
+	check := func(key config.Key, content string) {
 		t.Helper()
-		value, err := app.ClientNATSConfig(ctx, key, nil, userID)
-		if !errors.Is(err, wantErr) || value.Content != content {
-			t.Fatalf("value=%q error=%v, want content=%q error=%v", value.Content, err, content, wantErr)
+		value, err := app.ClientNATSConfig(ctx, key, nil)
+		if err != nil || value.Content != content {
+			t.Fatalf("value=%q error=%v, want content=%q", value.Content, err, content)
 		}
 	}
-	// Switching HTTP auth off must not allow anonymous or unrestricted NATS.
-	check(dev, "", "", clientnats.ErrUnauthorized)
-	check(dev, "12345678-1234-1234-1234-123456789abc", "", clientnats.ErrUnauthorized)
-	check(dev, reader.ID, "dev", nil)
-	check(prod, reader.ID, "", clientnats.ErrForbidden)
-
-	reader, err = store.UpdateUser(ctx, reader.ID, reader.Revision, storage.UserInput{Enabled: true, Grants: []storage.Grant{{Namespace: "prod", Group: "apps", Access: "read"}}})
-	if err != nil {
-		t.Fatal(err)
+	// Only a full grant in dev still reads prod over NATS, because the broker
+	// decided before the request reached this resolver.
+	check(config.Key{Namespace: "dev", Group: "apps", Name: "app"}, "dev")
+	check(config.Key{Namespace: "prod", Group: "apps", Name: "app"}, "prod")
+	if _, err := app.ClientNATSConfig(ctx, config.Key{Namespace: "prod", Group: "apps", Name: "missing"}, nil); !errors.Is(err, config.ErrNotFound) {
+		t.Fatalf("unknown configuration error = %v", err)
 	}
-	time.Sleep(time.Millisecond) // expire the deliberately short account snapshot cache
-	check(dev, reader.ID, "", clientnats.ErrForbidden)
-	check(prod, reader.ID, "prod", nil)
-	if _, err := store.UpdateUser(ctx, reader.ID, reader.Revision, storage.UserInput{}); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(time.Millisecond)
-	check(prod, reader.ID, "", clientnats.ErrUnauthorized)
 }

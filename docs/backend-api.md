@@ -117,9 +117,9 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 
 ## 客户端读取
 
-以下 HTTP 拉取与 WebSocket 订阅默认启用，可通过 `CONFHUB_CLIENT_HTTP=false` 关闭，并使用独立的 [业务 NATS mTLS](client-transport-security.md) 通道。NATS 默认向 `confhub.client.v1.get.<app>` 发送 `{"key":{...},"tags":{...}}`，不传 ConfHub 凭据，请求最多 256 KiB。Broker 通过证书映射和 ACL 限定 App，ConfHub 再按 `CONFHUB_CLIENT_NATS_ACCOUNTS` 映射出的本地用户检查读取权限。
+以下 HTTP 拉取与 WebSocket 订阅默认启用，可通过 `CONFHUB_CLIENT_HTTP=false` 关闭，并使用独立的 [业务 NATS mTLS](client-transport-security.md) 通道。NATS 请求 subject 为 `confhub.client.v2.<site>.read.<namespace>.<group>`，站点包含在 `CONFHUB_CLIENT_NATS_SUBJECT` 前缀中，例如 `confhub.client.v2.edge-01`；`namespace` 和 `group` 各限 `[A-Za-z0-9_-]{1,64}`，且只来自 subject，不在请求正文中。`get` 正文为 `{"op":"get","data_id":"<name>","tags":{...}}`，`digest` 为 `{"op":"digest","data_ids":[...],"tags":{...}}`（最多 64 个 id，一次只查一个 namespace/group 组合）。请求最多 256 KiB，不传 ConfHub 凭据。读取授权完全由 Broker 的证书映射和 subject ACL 决定；ConfHub 不再映射 App 到本地用户，也不在 NATS 路径检查 `config.read`。
 
-回复是 `_INBOX.confhub.<app>.>` 作用域内的单条 JSON 消息，不分片，完整编码回复受 Broker 协商的 `max_payload` 限制。成功为 `{"status":"ok","snapshot":{...}}`，删除仍使用快照中的现有 tombstone。其他状态为 `unauthorized`（无有效身份）、`forbidden`（无读取权限）、`too_large`（回复超过 Broker 上限）、`bad_request`（请求无效）、`unavailable`（服务不可用）。NATS SDK 订阅默认每 2 秒轮询当前快照，不使用 WebSocket。
+客户端订阅 `confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce>` 这条精确回复 subject，不使用 `_INBOX` 前缀。回复是单条 JSON 消息，不分片，完整编码回复受 Broker 协商的 `max_payload` 限制。成功为 `{"status":"ok","snapshot":{...}}`，删除仍使用快照中的现有 tombstone。`digest` 成功为 `{"status":"ok","entries":[{sequence,revision,id,deleted},...]}`，只返回元数据，不传输正文。其他状态为 `unauthorized`（无有效身份）、`forbidden`（无读取权限）、`too_large`（回复超过 Broker 上限）、`bad_request`（请求无效）、`unavailable`（服务不可用）。NATS SDK 订阅默认每 2 秒轮询：Go SDK 先请求版本摘要，只为 revisions 变化的 key 重新读取；Python SDK 逐 key 读取。都不使用 WebSocket。v2 失败不会回退到 v1 或 HTTP。
 
 `POST /api/client/login` 使用控制台用户登录并返回短期客户端令牌：
 
@@ -127,7 +127,7 @@ target 省略或为 `global` 时全量保存，`beta` 时覆盖唯一 beta；不
 {"account":"reader","username":"reader","password":"…"}
 ```
 
-成功返回 `{"token":"…","expires_in":3600,"username":"reader"}`。`account` 与 `username` 是别名，同时提供时必须相同。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket；standalone/cloud 默认 `required`，此时登录后的 `GET /api/client/config` 和 WebSocket 握手需带 `Authorization: Bearer <token>`；`optional` 对携带凭据的请求按账号授权，匿名请求保留旧行为；`off` 不校验。NATS 不受此开关影响，始终授权。客户端令牌带 `kind=client`，不能用于 `/api/admin`。详见 [users-permissions.md](users-permissions.md#客户端认证)。
+成功返回 `{"token":"…","expires_in":3600,"username":"reader"}`。`account` 与 `username` 是别名，同时提供时必须相同。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket；standalone/cloud 默认 `required`，此时登录后的 `GET /api/client/config` 和 WebSocket 握手需带 `Authorization: Bearer <token>`；`optional` 对携带凭据的请求按账号授权，匿名请求保留旧行为；`off` 不校验。NATS 不受此开关影响，其授权只由 Broker ACL 决定，不涉及账号或令牌。客户端令牌带 `kind=client`，不能用于 `/api/admin`。详见 [users-permissions.md](users-permissions.md#客户端认证)。
 
 `GET /api/client/config?namespace=public&group=DEFAULT_GROUP&name=service&tags=…`
 

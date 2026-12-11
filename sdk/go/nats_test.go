@@ -1,10 +1,15 @@
 package confhub
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +51,7 @@ func TestNATSOptionValidation(t *testing.T) {
 	// ConnectNATS owns every check that needs to dial, including addresses.
 	ctx := context.Background()
 	for _, addresses := range [][]string{{"https://server"}, {"tls://broker", "https://server"}, {"broker:4222"}, {}} {
-		if conn, err := ConnectNATS(ctx, addresses, time.Second, NATSOptions{App: "app"}); err == nil {
+		if conn, err := ConnectNATS(ctx, addresses, time.Second, NATSOptions{}); err == nil {
 			conn.Close()
 			t.Errorf("expected NATS address rejection for %v", addresses)
 		}
@@ -57,7 +62,7 @@ func TestNATSOptionValidation(t *testing.T) {
 		{Username: "user", Password: "password"},
 	} {
 		options.Addresses = []string{"tls://broker"}
-		options.NATS = &NATSOptions{App: "app"}
+		options.NATS = &NATSOptions{}
 		if c, err := New(options); err == nil || !strings.Contains(err.Error(), "credentials") {
 			if c != nil {
 				c.Stop()
@@ -78,21 +83,21 @@ func TestNATSOptionValidation(t *testing.T) {
 		options NATSOptions
 		want    string
 	}{
-		{NATSOptions{}, "app"},
-		{NATSOptions{App: "app*"}, "app"},
-		{NATSOptions{App: "app.extra"}, "app"},
-		{NATSOptions{App: "app\n"}, "app"},
-		{NATSOptions{App: strings.Repeat("a", 65)}, "app"},
-		{NATSOptions{App: strings.Repeat("a", 64)}, "CAFile"},
-		{NATSOptions{App: "app", Subject: "custom.>"}, "subject"},
-		{NATSOptions{App: "app", Subject: "custom..get"}, "subject"},
-		{NATSOptions{App: "app", Subject: "custom. get"}, "subject"},
-		{NATSOptions{App: "app", Subject: "custom.get+post"}, "subject"},
-		{NATSOptions{App: "app", Subject: "_INBOX.app"}, "subject"},
-		{NATSOptions{App: "app", Subject: "a." + strings.Repeat("a", 127)}, "subject"},
-		{NATSOptions{App: "app", Subject: "a." + strings.Repeat("b", 126)}, "CAFile"},
-		{NATSOptions{App: "app", PollInterval: 99 * time.Millisecond}, "poll interval"},
-		{NATSOptions{App: "App-01_a"}, "CAFile"},
+		{NATSOptions{}, "CAFile"},
+		{NATSOptions{Subject: "confhub.client.v2.edge-01"}, "CAFile"},
+		{NATSOptions{Subject: "confhub.client"}, "CAFile"},
+		{NATSOptions{Subject: "confhub.client.v2." + strings.Repeat("a", 110)}, "CAFile"},
+		{NATSOptions{Subject: "custom.>"}, "subject"},
+		{NATSOptions{Subject: "custom..get"}, "subject"},
+		{NATSOptions{Subject: "custom. get"}, "subject"},
+		{NATSOptions{Subject: "custom.get+post"}, "subject"},
+		{NATSOptions{Subject: "_INBOX.app"}, "subject"},
+		{NATSOptions{Subject: "a." + strings.Repeat("a", 127)}, "subject"},
+		{NATSOptions{Subject: "a." + strings.Repeat("b", 126)}, "confhub.client"},
+		{NATSOptions{Subject: "confhub.client.*"}, "subject"},
+		{NATSOptions{Subject: "Confhub.client.v2"}, "confhub.client"},
+		{NATSOptions{Subject: "confhub.client.a\n"}, "subject"},
+		{NATSOptions{PollInterval: 99 * time.Millisecond}, "poll interval"},
 	} {
 		conn, err := ConnectNATS(ctx, []string{"tls://broker"}, time.Second, tc.options)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -105,7 +110,7 @@ func TestNATSOptionValidation(t *testing.T) {
 }
 
 func TestNATSTransportRequiresBorrowedConnection(t *testing.T) {
-	if c, err := New(Options{Addresses: []string{"tls://broker"}, NATS: &NATSOptions{App: "app", CAFile: "ca", CertFile: "cert", KeyFile: "key"}}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
+	if c, err := New(Options{Addresses: []string{"tls://broker"}, NATS: &NATSOptions{CAFile: "ca", CertFile: "cert", KeyFile: "key"}}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
 		if c != nil {
 			c.Stop()
 		}
@@ -117,22 +122,26 @@ func TestNATSTransportRequiresBorrowedConnection(t *testing.T) {
 		}
 		t.Fatalf("Options.Conn without NATS must be rejected, got %v", err)
 	}
-	if _, err := newNATSTransport(nil, NATSOptions{App: "app"}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
+	if _, err := newNATSTransport(nil, NATSOptions{}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
 		t.Fatalf("nil connection must be rejected, got %v", err)
 	}
-	// A borrowed connection with the default inbox prefix cannot serve replies.
-	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{App: "app"}); err == nil || !strings.Contains(err.Error(), "inbox prefix") {
-		t.Fatalf("foreign inbox prefix must be rejected, got %v", err)
+	// Replies use the configured confhub.reply prefix, so a borrowed
+	// connection's own inbox no longer matters.
+	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{Subject: "confhub.client.v2.edge-01"}); err != nil {
+		t.Fatalf("valid subject must not depend on the connection inbox: %v", err)
 	}
-	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{App: "app*"}); err == nil || !strings.Contains(err.Error(), "app") {
-		t.Fatalf("invalid app must be rejected before the connection, got %v", err)
+	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{Subject: "custom.get"}); err == nil || !strings.Contains(err.Error(), "confhub.client") {
+		t.Fatalf("subject outside confhub.client must be rejected, got %v", err)
+	}
+	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{Subject: "confhub.client.*"}); err == nil || !strings.Contains(err.Error(), "subject") {
+		t.Fatalf("invalid subject must be rejected before the connection, got %v", err)
 	}
 }
 
 func TestNATSCacheIsolation(t *testing.T) {
 	dir := t.TempDir()
 	address := "tls://broker:4222"
-	baseline := natsTransport{subject: defaultNATSSubject + ".app", inboxPrefix: "_INBOX.confhub.app", certFingerprint: digest([]byte("cert A"))}
+	baseline := natsTransport{subject: defaultNATSSubject + ".edge-01", replyPrefix: replyPrefixFor(defaultNATSSubject + ".edge-01"), certFingerprint: digest([]byte("cert A"))}
 	cachePath := func(transport *natsTransport) string {
 		t.Helper()
 		c := &Client{addresses: []string{address}, tags: "{}", nats: transport}
@@ -146,8 +155,7 @@ func TestNATSCacheIsolation(t *testing.T) {
 		t.Error("NATS and HTTP share a disk cache")
 	}
 	for _, change := range []func(*natsTransport){
-		func(n *natsTransport) { n.subject = "custom.get" },
-		func(n *natsTransport) { n.inboxPrefix = "_INBOX.confhub.other-app" },
+		func(n *natsTransport) { n.subject = defaultNATSSubject + ".edge-02" },
 		func(n *natsTransport) { n.certFingerprint = digest([]byte("cert B")) },
 	} {
 		changed := baseline
@@ -237,9 +245,9 @@ func TestDecodeNATSReply(t *testing.T) {
 }
 
 func TestDigestReplyDecoding(t *testing.T) {
-	keys := []Key{{Namespace: "public", Group: "DEFAULT_GROUP", Name: "one"}, {Namespace: "public", Group: "DEFAULT_GROUP", Name: "two"}}
+	names := []string{"one", "two"}
 	ok := `{"status":"ok","entries":[{"sequence":7,"revision":2,"id":"a"},{"sequence":8,"revision":3,"id":"b","deleted":true}]}`
-	entries, err := decodeDigestReply(keys, []byte(ok), 1<<20)
+	entries, err := decodeDigestReply(names, []byte(ok), 1<<20)
 	if err != nil || len(entries) != 2 || entries[0].Sequence != 7 || !entries[1].Deleted || entries[1].ID != "b" {
 		t.Fatalf("valid digest: %+v, %v", entries, err)
 	}
@@ -258,7 +266,7 @@ func TestDigestReplyDecoding(t *testing.T) {
 		{`not json`, 1 << 20, ErrUnavailable},
 		{ok, 8, ErrTooLarge},
 	} {
-		if _, err := decodeDigestReply(keys, []byte(tc.data), tc.limit); !errors.Is(err, tc.want) {
+		if _, err := decodeDigestReply(names, []byte(tc.data), tc.limit); !errors.Is(err, tc.want) {
 			t.Errorf("decodeDigestReply(%s, limit %d) = %v, want %v", tc.data, tc.limit, err, tc.want)
 		}
 	}
@@ -283,6 +291,267 @@ func TestDigestStaleness(t *testing.T) {
 	} {
 		if got := client.stale(key, tc.entry); got != tc.want {
 			t.Errorf("stale(%+v) = %v, want %v", tc.entry, got, tc.want)
+		}
+	}
+}
+
+var natsReplyNonce = regexp.MustCompile(`^[0-9a-f]{24}$`)
+
+// TestNATSReadsUseGroupSubject checks that namespace and group travel as subject
+// tokens and never inside the body: the broker decides from the subject, so the
+// body must not be able to override it.
+func TestNATSReadsUseGroupSubject(t *testing.T) {
+	const prefix = "confhub.client.v2.edge-01"
+	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "config"}
+	requests := make(chan fakeNATSRequest, 2)
+	conn := startFakeNATS(t, func(request fakeNATSRequest) []byte {
+		requests <- request
+		var body struct {
+			Op      string   `json:"op"`
+			DataIDs []string `json:"data_ids"`
+		}
+		_ = json.Unmarshal(request.payload, &body)
+		if body.Op == "digest" {
+			entries := make([]digestEntry, len(body.DataIDs))
+			for i := range entries {
+				entries[i] = digestEntry{Sequence: int64(i + 1), Revision: 1, ID: "id"}
+			}
+			raw, _ := json.Marshal(struct {
+				Status  string        `json:"status"`
+				Entries []digestEntry `json:"entries"`
+			}{"ok", entries})
+			return raw
+		}
+		raw, _ := json.Marshal(struct {
+			Status   string   `json:"status"`
+			Snapshot Snapshot `json:"snapshot"`
+		}{"ok", Snapshot{Key: key, ID: "id", Sequence: 1, Revision: 1, Version: 1, Content: "value", Format: "text"}})
+		return raw
+	})
+	transport, err := newNATSTransport(conn, NATSOptions{Subject: prefix, PollInterval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if value, err := transport.get(ctx, key, `{"env":"test"}`); err != nil || value.Content != "value" {
+		t.Fatalf("get: content=%q error=%v", value.Content, err)
+	}
+	getBody := assertNATSGroupRequest(t, prefix, <-requests, key)
+	if len(getBody) != 3 {
+		t.Errorf("get body has %d fields: %v", len(getBody), getBody)
+	}
+	var op, dataID string
+	var tags map[string]string
+	if json.Unmarshal(getBody["op"], &op) != nil || op != "get" {
+		t.Errorf("get op = %q", op)
+	}
+	if json.Unmarshal(getBody["data_id"], &dataID) != nil || dataID != key.Name {
+		t.Errorf("get data_id = %q, want %q", dataID, key.Name)
+	}
+	if json.Unmarshal(getBody["tags"], &tags) != nil || tags["env"] != "test" {
+		t.Errorf("get tags = %v", tags)
+	}
+
+	names := []string{"one", "two"}
+	entries, err := transport.digest(ctx, key.Namespace, key.Group, names, `{"env":"test"}`)
+	if err != nil || len(entries) != len(names) {
+		t.Fatalf("digest: entries=%+v error=%v", entries, err)
+	}
+	digestBody := assertNATSGroupRequest(t, prefix, <-requests, key)
+	if len(digestBody) != 3 {
+		t.Errorf("digest body has %d fields: %v", len(digestBody), digestBody)
+	}
+	var gotNames []string
+	tags = nil
+	if json.Unmarshal(digestBody["op"], &op) != nil || op != "digest" {
+		t.Errorf("digest op = %q", op)
+	}
+	if json.Unmarshal(digestBody["data_ids"], &gotNames) != nil || strings.Join(gotNames, ",") != strings.Join(names, ",") {
+		t.Errorf("digest data_ids = %v, want %v", gotNames, names)
+	}
+	if json.Unmarshal(digestBody["tags"], &tags) != nil || tags["env"] != "test" {
+		t.Errorf("digest tags = %v", tags)
+	}
+}
+
+// A namespace or group that cannot be one subject token must be refused before
+// anything is published, otherwise a wildcard could steer the broker's ACL.
+func TestNATSInvalidGroupIsRejectedBeforePublish(t *testing.T) {
+	const prefix = "confhub.client.v2.edge-01"
+	requests := make(chan fakeNATSRequest, 1)
+	conn := startFakeNATS(t, func(request fakeNATSRequest) []byte {
+		requests <- request
+		return []byte(`{"status":"ok"}`)
+	})
+	transport, err := newNATSTransport(conn, NATSOptions{Subject: prefix, PollInterval: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, key := range []Key{
+		{Namespace: "", Group: "DEFAULT_GROUP", Name: "config"},
+		{Namespace: "public.*", Group: "DEFAULT_GROUP", Name: "config"},
+		{Namespace: "public", Group: "DEFAULT GROUP", Name: "config"},
+		{Namespace: "public", Group: "a.b", Name: "config"},
+		{Namespace: "public", Group: strings.Repeat("a", 65), Name: "config"},
+	} {
+		if _, err := transport.get(ctx, key, `{}`); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("get %v: %v, want ErrBadRequest", key, err)
+		}
+		if _, err := transport.digest(ctx, key.Namespace, key.Group, []string{key.Name}, `{}`); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("digest %v: %v, want ErrBadRequest", key, err)
+		}
+	}
+	select {
+	case request := <-requests:
+		t.Fatalf("invalid key reached the broker on %q", request.subject)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func assertNATSGroupRequest(t *testing.T, prefix string, request fakeNATSRequest, key Key) map[string]json.RawMessage {
+	t.Helper()
+	wantSubject := prefix + ".read." + key.Namespace + "." + key.Group
+	if request.subject != wantSubject {
+		t.Errorf("request subject = %q, want %q", request.subject, wantSubject)
+	}
+	wantReply := "confhub.reply" + strings.TrimPrefix(prefix, "confhub.client") + ".read." + key.Namespace + "." + key.Group + "."
+	nonce, ok := strings.CutPrefix(request.reply, wantReply)
+	if !ok || !natsReplyNonce.MatchString(nonce) {
+		t.Errorf("reply subject = %q, want a nonce under %q", request.reply, wantReply)
+	}
+	return decodeNATSBody(t, request.payload)
+}
+
+func decodeNATSBody(t *testing.T, payload []byte) map[string]json.RawMessage {
+	t.Helper()
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &body); err != nil {
+		t.Fatalf("decode request body %q: %v", payload, err)
+	}
+	if _, ok := body["namespace"]; ok {
+		t.Errorf("request body carries namespace: %s", payload)
+	}
+	if _, ok := body["group"]; ok {
+		t.Errorf("request body carries group: %s", payload)
+	}
+	return body
+}
+
+type fakeNATSRequest struct {
+	subject string
+	reply   string
+	payload []byte
+}
+
+type fakeNATSDialer struct{ conn net.Conn }
+
+func (d fakeNATSDialer) Dial(_, _ string) (net.Conn, error) { return d.conn, nil }
+
+const fakeNATSInfo = "INFO {\"server_id\":\"fake\",\"server_name\":\"fake\",\"version\":\"2.10.0\",\"proto\":1,\"go\":\"go1.23\",\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":false,\"max_payload\":1048576}\r\n"
+
+// startFakeNATS runs just enough of the NATS wire protocol to capture the
+// subject and body of one or more requests and answer on their reply subject.
+func startFakeNATS(t *testing.T, respond func(fakeNATSRequest) []byte) *nats.Conn {
+	t.Helper()
+	client, server := net.Pipe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		serveFakeNATS(server, respond)
+	}()
+	conn, err := nats.Connect("nats://fake:4222", nats.SetCustomDialer(fakeNATSDialer{client}),
+		nats.SkipHostLookup(), nats.Timeout(5*time.Second), nats.NoReconnect())
+	if err != nil {
+		client.Close()
+		t.Fatalf("connect fake NATS: %v", err)
+	}
+	t.Cleanup(func() {
+		conn.Close()
+		client.Close()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+		}
+	})
+	return conn
+}
+
+func serveFakeNATS(conn net.Conn, respond func(fakeNATSRequest) []byte) {
+	defer conn.Close()
+	if _, err := io.WriteString(conn, fakeNATSInfo); err != nil {
+		return
+	}
+	reader := bufio.NewReader(conn)
+	subscriptions := map[string]string{}
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		fields := strings.Fields(strings.TrimRight(line, "\r\n"))
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "PING":
+			if _, err := io.WriteString(conn, "PONG\r\n"); err != nil {
+				return
+			}
+		case "SUB":
+			if len(fields) != 3 {
+				return
+			}
+			subscriptions[fields[1]] = fields[2]
+		case "UNSUB":
+			if len(fields) >= 2 {
+				for subject, sid := range subscriptions {
+					if sid == fields[1] {
+						delete(subscriptions, subject)
+					}
+				}
+			}
+		case "PUB":
+			if len(fields) != 3 && len(fields) != 4 {
+				return
+			}
+			reply := ""
+			if len(fields) == 4 {
+				reply = fields[2]
+			}
+			size, err := strconv.Atoi(fields[len(fields)-1])
+			if err != nil || size < 0 {
+				return
+			}
+			payload := make([]byte, size)
+			if _, err := io.ReadFull(reader, payload); err != nil {
+				return
+			}
+			var crlf [2]byte
+			if _, err := io.ReadFull(reader, crlf[:]); err != nil {
+				return
+			}
+			request := fakeNATSRequest{subject: fields[1], reply: reply, payload: payload}
+			if reply == "" {
+				continue
+			}
+			response := respond(request)
+			sid, ok := subscriptions[reply]
+			if response == nil || !ok {
+				continue
+			}
+			if _, err := fmt.Fprintf(conn, "MSG %s %s %d\r\n", reply, sid, len(response)); err != nil {
+				return
+			}
+			if _, err := conn.Write(response); err != nil {
+				return
+			}
+			if _, err := io.WriteString(conn, "\r\n"); err != nil {
+				return
+			}
 		}
 	}
 }

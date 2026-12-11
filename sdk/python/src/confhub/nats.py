@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import ssl
 import tempfile
 from collections.abc import Sequence
@@ -40,32 +41,39 @@ _REPLY_ERRORS = {
 _CERT_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.S)
 
 
+_KEY_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 @dataclass(frozen=True)
 class NATSOptions:
     ca_file: str | os.PathLike[str]
     cert_file: str | os.PathLike[str]
     key_file: str | os.PathLike[str]
-    app: str
-    subject: str = "confhub.client.v1.get"
+    # The request prefix carries the site, for example "confhub.client.v2.edge-01".
+    # A read appends ".read.<namespace>.<group>", so the broker ACL decides which
+    # configuration groups this identity may ask for.
+    subject: str = "confhub.client.v2"
     poll_interval: float = 2.0
 
     @property
-    def inbox_prefix(self) -> str:
-        return f"_INBOX.confhub.{self.app}"
+    def reply_prefix(self) -> str:
+        return self.subject.replace("confhub.client", "confhub.reply", 1)
 
-    @property
-    def request_subject(self) -> str:
-        return f"{self.subject}.{self.app}"
+    def request_subject(self, key: Key) -> str:
+        return f"{self.subject}.read.{key.namespace}.{key.group}"
+
+    def reply_subject(self, key: Key, nonce: str) -> str:
+        return f"{self.reply_prefix}.read.{key.namespace}.{key.group}.{nonce}"
 
     def __post_init__(self) -> None:
-        if not isinstance(self.app, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", self.app):
-            raise ValueError("NATS app must match [A-Za-z0-9_-]{1,64}")
         if (
             len(self.subject) > 128
             or self.subject.startswith("_INBOX.")
             or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*", self.subject)
         ):
             raise ValueError("NATS subject must be a literal request subject of at most 128 bytes")
+        if not self.subject.startswith("confhub.client"):
+            raise ValueError('NATS subject must start with "confhub.client"')
         if not math.isfinite(self.poll_interval) or self.poll_interval < 0.1:
             raise ValueError("NATS poll_interval must be at least 0.1 seconds")
 
@@ -186,7 +194,6 @@ class NATSTransport:
                 await connection.connect(
                     servers=list(self._addresses),
                     tls=self._tls,
-                    inbox_prefix=self.options.inbox_prefix,
                     allow_reconnect=True,
                     connect_timeout=math.ceil(self._timeout),
                     error_cb=self._broker_error,
@@ -198,7 +205,10 @@ class NATSTransport:
             return connection
 
     async def _receive(self, key: Key, tags: str, deadline: float) -> Snapshot:
-        payload = {"key": key.to_dict(), "tags": json.loads(tags)}
+        if not _KEY_TOKEN.fullmatch(key.namespace) or not _KEY_TOKEN.fullmatch(key.group):
+            raise BadRequest("namespace and group must each be one subject token")
+        # The subject fixes the group; the body names the configuration inside it.
+        payload = {"op": "get", "data_id": key.name, "tags": json.loads(tags)}
         request = json.dumps(payload, separators=(",", ":")).encode()
         if len(request) > _MAX_REQUEST_BYTES:
             raise TooLarge("NATS configuration request too large")
@@ -210,8 +220,17 @@ class NATSTransport:
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise asyncio.TimeoutError
-        # Native request uses the app inbox prefix plus a mux token and a request token.
-        message = await connection.request(self.options.request_subject, request, timeout=remaining)
+        # Subscribe to a reply inside the same group instead of the connection's
+        # shared _INBOX: a certificate that may read a group may also read its
+        # replies, and no other certificate can subscribe to them.
+        reply_subject = self.options.reply_subject(key, secrets.token_hex(12))
+        subscription = await connection.subscribe(reply_subject)
+        try:
+            await connection.publish(self.options.request_subject(key), request, reply=reply_subject)
+            await connection.flush()
+            message = await subscription.next_msg(timeout=remaining)
+        finally:
+            await subscription.unsubscribe()
         self._broker_denial = None  # A reply proves that both sides of the broker ACL allowed it.
         if limit and len(message.data) > limit:
             raise TooLarge("NATS configuration response too large")

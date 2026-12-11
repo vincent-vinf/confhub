@@ -2,12 +2,14 @@
 x-nats: &nats
   environment:
     CONFHUB_CLIENT_HTTP: ${CONFHUB_CLIENT_HTTP:-false}
-    # Business NATS always requires mapped identities and ConfHub grants.
+    # The broker mTLS ACL is the only authority for business reads.
     # CONFHUB_CLIENT_AUTH only controls HTTP/WebSocket.
     CONFHUB_CLIENT_NATS: "true"
     CONFHUB_CLIENT_NATS_URL: ${CONFHUB_CLIENT_NATS_URL:?set the TLS business NATS URLs}
-    CONFHUB_CLIENT_NATS_ACCOUNTS: ${CONFHUB_CLIENT_NATS_ACCOUNTS:?set the business NATS app-to-user UUID mappings}
-    CONFHUB_CLIENT_NATS_SUBJECT: ${CONFHUB_CLIENT_NATS_SUBJECT:-confhub.client.v1.get}
+    # The prefix must carry the site, for example confhub.client.v2.edge-01;
+    # SDKs append read.<namespace>.<group> and subscribe to the matching
+    # confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce> reply subject.
+    CONFHUB_CLIENT_NATS_SUBJECT: ${CONFHUB_CLIENT_NATS_SUBJECT:-confhub.client.v2}
     CONFHUB_CLIENT_NATS_CA_FILE: /run/confhub-nats/ca.crt
     CONFHUB_CLIENT_NATS_CERT_FILE: /run/confhub-nats/client.crt
     CONFHUB_CLIENT_NATS_KEY_FILE: /run/confhub-nats/client.key

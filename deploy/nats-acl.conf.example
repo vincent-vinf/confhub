@@ -1,5 +1,5 @@
 # Dedicated ConfHub business-config broker; do not reuse a broad or replication account.
-# Mount certs read-only. Use a separate responder cert and one identity per trust group.
+# Mount certs read-only. Use a separate responder cert and one identity per configuration group.
 port: 4222
 max_payload: 1048576
 tls {
@@ -9,23 +9,48 @@ tls {
   verify_and_map: true
 }
 
+# The group list below is where an edge grants access to configuration groups.
+# A certificate maps to one or more groups; adding a group to the allow list is
+# the only way to add access. ConfHub does not check accounts or config.read
+# grants on this path, so the broker ACL is the sole authority.
 authorization {
   users: [
     # These users must match the email SAN in the corresponding client cert.
+    # The main site certificate (fleet/cloud or fleet/edge-01) both answers reads
+    # and may read the groups its ACL lists. It is never handed to an agent.
     {user: "confhub@config.example", permissions: {
-      # Match the responder's wildcard queue subscriptions (reads and digests).
-      subscribe: ["confhub.client.v1.get.*", "confhub.client.v1.get.digest.*"]
-      # Native clients may append one (old request style) or two literal tokens.
-      publish: ["_INBOX.confhub.example_app.>", "_INBOX.confhub.another_app.>"]
+      # As responder: one queue subscription covering <namespace>.<group> below "read".
+      subscribe: {
+        allow: ["confhub.client.v2.edge-01.read.*.*",
+                # As a client: only this site's reply space for its own groups.
+                "confhub.reply.v2.edge-01.read.fleet.edge-01.>",
+                "confhub.reply.v2.edge-01.read.fleet.edge-shared.>"]
+        # Never mix the replication channel or the retired v1 subjects into this account.
+        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
+      }
+      publish: {
+        allow: ["confhub.client.v2.edge-01.read.fleet.edge-01",
+                "confhub.client.v2.edge-01.read.fleet.edge-shared",
+                # As responder: replies for every group this identity serves.
+                # Granting a new group also means allowing its reply prefix here,
+                # otherwise the responder cannot answer that group at all.
+                "confhub.reply.v2.edge-01.read.fleet.edge-01.>",
+                "confhub.reply.v2.edge-01.read.fleet.edge-shared.>",
+                "confhub.reply.v2.edge-01.read.fleet.edge-01-agent.>"]
+        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
+      }
     }},
-    {user: "example-app@config.example", permissions: {
-      # The digest subject only carries revisions, but it needs its own grant.
-      publish: ["confhub.client.v1.get.example_app", "confhub.client.v1.get.digest.example_app"]
-      subscribe: ["_INBOX.confhub.example_app.>"]
-    }},
-    {user: "another-app@config.example", permissions: {
-      publish: ["confhub.client.v1.get.another_app", "confhub.client.v1.get.digest.another_app"]
-      subscribe: ["_INBOX.confhub.another_app.>"]
+    # An agent certificate may only read its own agent group, and its replies stay
+    # in that group's reply prefix, so it cannot subscribe to another group's answers.
+    {user: "edge-01-agent@config.example", permissions: {
+      publish: {
+        allow: ["confhub.client.v2.edge-01.read.fleet.edge-01-agent"]
+        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
+      }
+      subscribe: {
+        allow: ["confhub.reply.v2.edge-01.read.fleet.edge-01-agent.>"]
+        deny: ["confhub.replication.>", "confhub.client.v1.>", "confhub.reply.v1.>"]
+      }
     }}
   ]
 }

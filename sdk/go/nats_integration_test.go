@@ -83,29 +83,87 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	setReply := func(raw []byte) { reply.Store(&raw) }
 	first := snapshot(1, content)
 	setReply(envelope("ok", &first))
-	subject := options.Subject + "." + options.App
-	inboxPrefix := "_INBOX.confhub." + options.App + "."
-	var requests atomic.Int64
-	requestSeen := make(chan struct{}, 1)
-	requestSub, err := responder.Subscribe(subject, func(msg *nats.Msg) {
-		requests.Add(1)
-		select {
-		case requestSeen <- struct{}{}:
-		default:
+	subject := options.Subject
+	var gets atomic.Int64
+	getSeen := make(chan struct{}, 1)
+	// Every read, digest or content, travels on the group subject and is
+	// answered on the confhub.reply subject of the same group.
+	requestSub, err := responder.Subscribe(subject+".read.*.*", func(msg *nats.Msg) {
+		namespace, group, ok := natsGroupFromSubject(subject, msg.Subject)
+		if !ok || namespace != key.Namespace || group != key.Group {
+			t.Errorf("request subject %q does not name %s/%s", msg.Subject, key.Namespace, key.Group)
+			return
 		}
-		suffix, appInbox := strings.CutPrefix(msg.Reply, inboxPrefix)
-		connToken, requestToken, nativeInbox := strings.Cut(suffix, ".")
+		replyPrefix := replyPrefixFor(subject) + ".read." + namespace + "." + group + "."
+		nonce, ok := strings.CutPrefix(msg.Reply, replyPrefix)
+		if !ok || len(nonce) != 24 {
+			t.Errorf("reply subject %q is not a nonce under %q", msg.Reply, replyPrefix)
+		}
 		var fields map[string]json.RawMessage
-		var gotKey Key
-		var tags map[string]string
-		if err := json.Unmarshal(msg.Data, &fields); err != nil || len(fields) != 2 ||
-			json.Unmarshal(fields["key"], &gotKey) != nil || gotKey != key ||
-			json.Unmarshal(fields["tags"], &tags) != nil || tags["env"] != "test" ||
-			msg.Subject != subject || !appInbox || !nativeInbox || connToken == "" || requestToken == "" || strings.Contains(requestToken, ".") {
-			t.Error("expected a native request to the configured app subject with only key and tags and an app-scoped reply inbox")
+		if err := json.Unmarshal(msg.Data, &fields); err != nil || fields["namespace"] != nil || fields["group"] != nil {
+			t.Errorf("request body must not carry namespace or group: %s", msg.Data)
+			return
 		}
-		if err := msg.Respond(*reply.Load()); err != nil {
-			t.Errorf("publish one native JSON response: %v", err)
+		var op string
+		_ = json.Unmarshal(fields["op"], &op)
+		var tags map[string]string
+		if json.Unmarshal(fields["tags"], &tags) != nil || tags["env"] != "test" {
+			t.Errorf("request tags = %v", tags)
+		}
+		switch op {
+		case "get":
+			gets.Add(1)
+			select {
+			case getSeen <- struct{}{}:
+			default:
+			}
+			if len(fields) != 3 {
+				t.Errorf("get body fields = %v", fields)
+			}
+			var name string
+			if json.Unmarshal(fields["data_id"], &name) != nil || name != key.Name {
+				t.Errorf("get data_id = %q, want %q", name, key.Name)
+			}
+			if err := msg.Respond(*reply.Load()); err != nil {
+				t.Errorf("publish one native JSON response: %v", err)
+			}
+		case "digest":
+			if len(fields) != 3 {
+				t.Errorf("digest body fields = %v", fields)
+			}
+			var names []string
+			if err := json.Unmarshal(fields["data_ids"], &names); err != nil {
+				t.Errorf("decode digest data_ids: %v", err)
+				return
+			}
+			// Derive the digest from the same current answer a get would see,
+			// so watch tests can drive both operations with setReply.
+			var current struct {
+				Status   string    `json:"status"`
+				Snapshot *Snapshot `json:"snapshot"`
+			}
+			_ = json.Unmarshal(*reply.Load(), &current)
+			var entries []digestEntry
+			if current.Status == "ok" && current.Snapshot != nil {
+				for range names {
+					entries = append(entries, digestEntry{Sequence: current.Snapshot.Sequence, Revision: current.Snapshot.Revision, ID: current.Snapshot.ID, Deleted: current.Snapshot.Deleted})
+				}
+			}
+			raw, err := json.Marshal(struct {
+				Status  string        `json:"status"`
+				Entries []digestEntry `json:"entries"`
+			}{
+				current.Status, entries,
+			})
+			if err != nil {
+				t.Errorf("encode digest reply: %v", err)
+				return
+			}
+			if err := msg.Respond(raw); err != nil {
+				t.Errorf("publish digest response: %v", err)
+			}
+		default:
+			t.Errorf("unexpected request op %q", op)
 		}
 	})
 	if err != nil {
@@ -117,7 +175,7 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	if value, err := c.Get(ctx, key); err != nil || value.Content != content || value.Source != Online {
 		t.Fatalf("large Get: content size %d, source %q, error %v", len(value.Content), value.Source, err)
 	}
-	if count := requests.Load(); count != 1 {
+	if count := gets.Load(); count != 1 {
 		t.Fatalf("Get used %d native requests, want 1", count)
 	}
 
@@ -173,9 +231,9 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	if value, err := c.nats.get(ctx, key, tags); err != nil || value.Sequence != 1 {
 		t.Fatalf("Get at request ceiling: sequence %d, error %v", value.Sequence, err)
 	}
-	before := requests.Load()
+	before := gets.Load()
 	select {
-	case <-requestSeen:
+	case <-getSeen:
 	default:
 	}
 	tooBig := brokerIntegrationTags(t, key, maxNATSRequestBytes+1)
@@ -183,8 +241,8 @@ func TestNATSBrokerIntegration(t *testing.T) {
 		t.Fatalf("Get above request ceiling: %v; want ErrTooLarge", err)
 	}
 	select {
-	case <-requestSeen:
-		t.Fatalf("oversized request reached the broker (request count %d -> %d)", before, requests.Load())
+	case <-getSeen:
+		t.Fatalf("oversized request reached the broker (request count %d -> %d)", before, gets.Load())
 	case <-time.After(50 * time.Millisecond):
 	}
 
@@ -284,8 +342,13 @@ func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 		t.Fatalf("broker max_payload=%d; need 1024 <= max_payload < %d", limit, maxNATSRequestBytes)
 	}
 	var requests atomic.Int64
-	_, err := responder.conn.Subscribe(options.Subject+"."+options.App, func(msg *nats.Msg) {
+	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "config"}
+	_, err := responder.conn.Subscribe(options.Subject+".read.*.*", func(msg *nats.Msg) {
 		requests.Add(1)
+		namespace, group, ok := natsGroupFromSubject(options.Subject, msg.Subject)
+		if !ok || namespace != key.Namespace || group != key.Group {
+			t.Errorf("request subject %q does not name %s/%s", msg.Subject, key.Namespace, key.Group)
+		}
 		if len(msg.Data) != limit {
 			t.Errorf("broker received %d-byte request; want %d bytes", len(msg.Data), limit)
 		}
@@ -299,7 +362,6 @@ func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 	if err := responder.conn.FlushWithContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "config"}
 	if _, err := client.get(ctx, key, brokerIntegrationTags(t, key, limit)); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("request at broker ceiling: %v; want responder's ErrForbidden", err)
 	}
@@ -314,17 +376,32 @@ func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 func brokerIntegrationNATSOptions() NATSOptions {
 	return NATSOptions{
 		CAFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_CA"), CertFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_CERT"), KeyFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_KEY"),
-		App: "sdk-integration", Subject: "confhub.test." + strings.TrimPrefix(nats.NewInbox(), "_INBOX."), PollInterval: 100 * time.Millisecond,
+		Subject: "confhub.client.v2.test." + strings.TrimPrefix(nats.NewInbox(), "_INBOX."), PollInterval: 100 * time.Millisecond,
 	}
+}
+
+// natsGroupFromSubject reads the namespace and group the broker sees, never the
+// body, so a responder enforces the same subject policy as production.
+func natsGroupFromSubject(prefix, subject string) (namespace, group string, ok bool) {
+	rest, found := strings.CutPrefix(subject, prefix+".read.")
+	if !found {
+		return "", "", false
+	}
+	parts := strings.Split(rest, ".")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }
 
 func brokerIntegrationTags(t *testing.T, key Key, requestBytes int) string {
 	t.Helper()
 	const tags = `{"env":"test","padding":""}`
 	raw, err := json.Marshal(struct {
-		Key  Key             `json:"key"`
-		Tags json.RawMessage `json:"tags"`
-	}{key, json.RawMessage(tags)})
+		Op     string          `json:"op"`
+		DataID string          `json:"data_id"`
+		Tags   json.RawMessage `json:"tags"`
+	}{"get", key.Name, json.RawMessage(tags)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,15 +423,20 @@ func TestNATSBorrowedConnectionIsSharedAndOutlivesClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if got, want := conn.Opts.Name, "confhub."+options.App; got != want {
+	if got, want := conn.Opts.Name, "confhub"; got != want {
 		t.Fatalf("connection name = %q, want %q", got, want)
-	}
-	if got, want := conn.Opts.InboxPrefix, natsInboxPrefix(options.App); got != want {
-		t.Fatalf("inbox prefix = %q, want %q", got, want)
 	}
 
 	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "shared"}
-	if _, err := conn.Subscribe(options.Subject+"."+options.App, func(msg *nats.Msg) {
+	if _, err := conn.Subscribe(options.Subject+".read.*.*", func(msg *nats.Msg) {
+		namespace, group, ok := natsGroupFromSubject(options.Subject, msg.Subject)
+		if !ok || namespace != key.Namespace || group != key.Group {
+			t.Errorf("request subject %q does not name %s/%s", msg.Subject, key.Namespace, key.Group)
+		}
+		wantReply := replyPrefixFor(options.Subject) + ".read." + namespace + "." + group + "."
+		if _, ok := strings.CutPrefix(msg.Reply, wantReply); !ok {
+			t.Errorf("reply subject %q is outside %q", msg.Reply, wantReply)
+		}
 		snapshot := Snapshot{Key: key, ID: "id", Sequence: 1, Revision: 1, Version: 1, Content: "shared", Format: "text"}
 		raw, err := json.Marshal(struct {
 			Status   string    `json:"status"`
@@ -442,38 +524,47 @@ func TestNATSDigestPollingTransfersOnlyRevisions(t *testing.T) {
 		return raw
 	}
 	var gets, digests atomic.Int64
-	if _, err := conn.Subscribe(options.Subject+"."+options.App, func(msg *nats.Msg) {
-		gets.Add(1)
-		seq := revision.Load()
-		if err := msg.Respond(envelope("ok", &Snapshot{Key: key, ID: "cfg", Sequence: seq, Revision: seq, Version: seq, Content: "value", Format: "text"})); err != nil {
-			t.Errorf("publish snapshot: %v", err)
+	if _, err := conn.Subscribe(options.Subject+".read.*.*", func(msg *nats.Msg) {
+		namespace, group, ok := natsGroupFromSubject(options.Subject, msg.Subject)
+		if !ok || namespace != key.Namespace || group != key.Group {
+			t.Errorf("request subject %q does not name %s/%s", msg.Subject, key.Namespace, key.Group)
 		}
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := conn.Subscribe(options.Subject+".digest."+options.App, func(msg *nats.Msg) {
-		digests.Add(1)
 		var request struct {
-			Keys []Key `json:"keys"`
+			Op      string   `json:"op"`
+			DataID  string   `json:"data_id"`
+			DataIDs []string `json:"data_ids"`
 		}
 		if err := json.Unmarshal(msg.Data, &request); err != nil {
-			t.Errorf("decode digest request: %v", err)
-		}
-		entries := make([]digestEntry, 0, len(request.Keys))
-		seq := revision.Load()
-		for range request.Keys {
-			entries = append(entries, digestEntry{Sequence: seq, Revision: seq, ID: "cfg"})
-		}
-		raw, err := json.Marshal(struct {
-			Status  string        `json:"status"`
-			Entries []digestEntry `json:"entries"`
-		}{"ok", entries})
-		if err != nil {
-			t.Errorf("encode digest reply: %v", err)
+			t.Errorf("decode request: %v", err)
 			return
 		}
-		if err := msg.Respond(raw); err != nil {
-			t.Errorf("publish digest: %v", err)
+		switch request.Op {
+		case "get":
+			gets.Add(1)
+			seq := revision.Load()
+			if err := msg.Respond(envelope("ok", &Snapshot{Key: key, ID: "cfg", Sequence: seq, Revision: seq, Version: seq, Content: "value", Format: "text"})); err != nil {
+				t.Errorf("publish snapshot: %v", err)
+			}
+		case "digest":
+			digests.Add(1)
+			entries := make([]digestEntry, 0, len(request.DataIDs))
+			seq := revision.Load()
+			for range request.DataIDs {
+				entries = append(entries, digestEntry{Sequence: seq, Revision: seq, ID: "cfg"})
+			}
+			raw, err := json.Marshal(struct {
+				Status  string        `json:"status"`
+				Entries []digestEntry `json:"entries"`
+			}{"ok", entries})
+			if err != nil {
+				t.Errorf("encode digest reply: %v", err)
+				return
+			}
+			if err := msg.Respond(raw); err != nil {
+				t.Errorf("publish digest: %v", err)
+			}
+		default:
+			t.Errorf("unexpected request op %q", request.Op)
 		}
 	}); err != nil {
 		t.Fatal(err)

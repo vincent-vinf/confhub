@@ -81,7 +81,7 @@ _ = err
 
 客户端令牌只证明密码已通过校验；每次 HTTP 读取和 WebSocket 订阅仍按账号当前授权检查。禁用账号或修改授权通常会在数秒内生效，WebSocket 会因账号 revision 变化而断开并由 SDK 重建订阅。令牌到期也会触发重连和重新登录。使用明文 HTTP 时密码和令牌没有传输保护。
 
-Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket。NATS 不发送 ConfHub 凭据，使用 Broker mTLS 证书与严格 subject ACL，并由服务端将 App 映射到本地用户授权。
+Go SDK 的 `Options.Account/Username/Password` 只适用于 HTTP/WebSocket。NATS 不发送 ConfHub 凭据，使用 Broker mTLS 证书与严格 subject ACL；授权只由 Broker 决定，ConfHub 不再映射 App 到本地用户。
 
 此接口合并初始读取与订阅注册，不需要先调用 `Get`；多地址故障切换仍可能产生多个 HTTP 请求。返回注册时的初始快照，后续通知可能在方法返回前开始执行。若应用需要依赖返回的初始内容处理通知，应在回调中等待初始内容完成初始化。替换失败保留原订阅；成功替换会取消原回调的 context，已经进入的原回调可能继续完成。传入 context 管理整个订阅生命周期，不应使用仅供一次读取的短超时 context。
 
@@ -160,13 +160,13 @@ Python 不存在时抛出 `NotFound`（带 `snapshot`），无服务器且无缓
 
 ## NATS mTLS
 
-服务端和 Broker 配置见 [部署指南](client-transport-security.md)。订阅在 NATS 模式下不按 key 拉取整份配置：每个轮询周期只请求一次 `<subject>.digest.<app>` 版本摘要（单次最多 64 个 key），只有摘要变化的 key 才会重新读取；服务端尚未提供 digest responder 时 SDK 自动退回逐 key 读取。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、应用客户端证书与私钥，以及配置互信组 `App` / `app`（取代 `InboxPrefix` / `inbox_prefix`）。此处的 `example_app` 派生请求 subject `confhub.client.v1.get.example_app` 和 inbox 前缀 `_INBOX.confhub.example_app`；订阅 ACL 为 `_INBOX.confhub.example_app.>`，以支持原生客户端可能追加的一级或两级后缀。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。
+服务端和 Broker 配置见 [部署指南](client-transport-security.md)。NATS 请求 subject 为 `<Subject>.read.<namespace>.<group>`，回复为 `confhub.reply.v2.<site>.read.<namespace>.<group>.<nonce>`，没有 `_INBOX` 前缀。选用 NATS 时，SDK 的地址改为 `tls://` Broker 地址，必须提供 CA、客户端证书与私钥，以及**带站点**的 `Subject` / `subject`（默认 `confhub.client.v2`，应设为如 `confhub.client.v2.edge-01`）。namespace 和 group 来自 `Key`，各限 `[A-Za-z0-9_-]{1,64}`；证书能读哪些分组由 Broker ACL 决定，添加分组就是添加访问。Go SDK 的订阅每个轮询周期对每个 namespace+group 组合请求一次版本摘要（单次最多 64 个 id），只有 revision 变化的 key 才重新读取；服务端尚未提供 digest responder 时自动退回逐 key 读取。摘要只返回 sequence/revision/id/deleted 元数据。Python SDK 逐 key 轮询。证书校验失败不会改用 HTTP；无网络时原有离线缓存策略仍适用。v2 失败不会回退到 v1 或 HTTP，也不复用 v1 缓存。
 
 ```go
-// SDK 不开连接：一个进程每个 App 建一条，所有客户端借用同一条。
+// SDK 不开连接：一个进程每张客户端证书建一条，所有客户端借用同一条。
 conn, err := confhub.ConnectNATS(ctx, []string{"tls://nats.example.internal:4222"}, 2*time.Second, confhub.NATSOptions{
     CAFile: "/run/certs/ca.crt", CertFile: "/run/certs/app.crt", KeyFile: "/run/certs/app.key",
-    App: "example_app",
+    Subject: "confhub.client.v2.edge-01",
 })
 if err != nil {
     return err
@@ -175,7 +175,7 @@ defer conn.Close()
 
 client, err := confhub.New(confhub.Options{
     Addresses: []string{"tls://nats.example.internal:4222"},
-    NATS:      &confhub.NATSOptions{App: "example_app"},
+    NATS:      &confhub.NATSOptions{Subject: "confhub.client.v2.edge-01"},
     Conn:      conn,
 })
 ```
@@ -191,15 +191,15 @@ with Client(
     ["tls://nats.example.internal:4222"],
     nats=NATSOptions(
         ca_file="/run/certs/ca.crt", cert_file="/run/certs/app.crt",
-        key_file="/run/certs/app.key", app="example_app",
+        key_file="/run/certs/app.key", subject="confhub.client.v2.edge-01",
     ),
 ) as client:
     ...
 ```
 
-`AsyncClient` 使用同样的 `nats=` 参数。`Get`/`get()` 直接请求 NATS；`Subscribe`/`subscribe()` 按周期通过 NATS 重新读取已订阅的键并通知变化（默认 2 秒，可通过 `PollInterval` / `poll_interval` 调整），不使用 WebSocket，也不保证捕获每个中间版本。NATS 订阅不会作为 WebSocket 连接出现在管理控制台的在线客户端列表。
+`AsyncClient` 使用同样的 `nats=` 参数。`Get`/`get()` 直接请求 NATS；`Subscribe`/`subscribe()` 按周期逐 key 通过 NATS 重新读取已订阅的键并通知变化（默认 2 秒，可通过 `PollInterval` / `poll_interval` 调整），不使用 WebSocket，也不保证捕获每个中间版本。NATS 订阅不会作为 WebSocket 连接出现在管理控制台的在线客户端列表。
 
-可选 `Subject` / `subject` 仍配置请求前缀，须与服务端、ACL 一致。NATS v1 与旧版分帧协议不兼容。请求最多 256 KiB，回复为一条编码 JSON，大小受 Broker 协商的 `max_payload` 限制；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。明确的认证或授权拒绝、超限和无效请求不会回退到缓存；Broker 不可达时仍按原离线缓存策略处理。
+`Subject` / `subject` 配置请求前缀，须与服务端、Broker ACL 中的站点一致。NATS v2 与 v1 的每 App subject、`_INBOX` 回复和 app→用户映射不兼容。请求最多 256 KiB，回复为一条编码 JSON，大小受 Broker 协商的 `max_payload` 限制；`ok` 携带快照（包括现有删除 tombstone）。`too_large` 对应 Go `ErrTooLarge` / Python `TooLarge`，`bad_request` 对应 `ErrBadRequest` / `BadRequest`；完整状态见 [API](backend-api.md#客户端读取)。明确的认证或授权拒绝、超限和无效请求不会回退到缓存；Broker 不可达时仍按原离线缓存策略处理。
 
 ## 共同语义
 

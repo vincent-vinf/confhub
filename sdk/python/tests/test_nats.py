@@ -38,34 +38,36 @@ def reply(status: str, snapshot: Snapshot | None = None) -> bytes:
 
 class NATSOptionsTest(unittest.TestCase):
     def test_validation(self):
-        with self.assertRaises(TypeError):
-            NATSOptions("ca.pem", "cert.pem", "key.pem")
-        options = NATSOptions("ca.pem", "cert.pem", "key.pem", app="app-1_")
-        self.assertEqual(options.subject, "confhub.client.v1.get")
-        self.assertEqual(options.request_subject, "confhub.client.v1.get.app-1_")
-        self.assertEqual(options.inbox_prefix, "_INBOX.confhub.app-1_")
+        options = NATSOptions("ca.pem", "cert.pem", "key.pem")
+        self.assertEqual(options.subject, "confhub.client.v2")
+        self.assertEqual(options.reply_prefix, "confhub.reply.v2")
         self.assertEqual(options.poll_interval, 2)
+        key = Key("demo")
         self.assertEqual(
-            replace(options, subject="custom.get").request_subject, "custom.get.app-1_"
+            options.request_subject(key), "confhub.client.v2.read.public.DEFAULT_GROUP"
         )
-        replace(options, app="a" * 64)
-        for app in ("", "_INBOX.app", "a.b", "*", ">", "foo\n", "α", "a" * 65):
-            with self.subTest(app=app), self.assertRaises(ValueError):
-                replace(options, app=app)
-        replace(options, subject="a" * 128)
-        replace(options, subject="CONFHUB-v1._get")
+        self.assertRegex(
+            options.reply_subject(key, "nonce"),
+            r"^confhub\.reply\.v2\.read\.public\.DEFAULT_GROUP\.nonce$",
+        )
+        site = NATSOptions("ca.pem", "cert.pem", "key.pem", subject="confhub.client.v2.edge-01")
+        self.assertEqual(site.reply_prefix, "confhub.reply.v2.edge-01")
+        longest = "confhub.client" + "a" * (128 - len("confhub.client"))
+        self.assertEqual(len(longest), 128)
+        replace(options, subject=longest)
         for subject in (
             "",
-            ".x",
-            "x..y",
-            "x.*",
-            "x.>",
-            "x y",
-            "x\0y",
-            "x/y",
-            "xé",
-            "_INBOX.app",
-            "a" * 129,
+            "confhub.clien",
+            "other.subject",
+            "confhub.client.*",
+            "confhub.client.>",
+            "confhub.client.v2..edge",
+            "confhub.client.v2 edge",
+            "confhub.client.v2\0edge",
+            "confhub.client.v2/edge",
+            "confhub.client.v2.é",
+            "_INBOX.confhub.client",
+            "confhub.client." + "a" * 120,
         ):
             with self.subTest(subject=subject), self.assertRaises(ValueError):
                 replace(options, subject=subject)
@@ -86,8 +88,27 @@ class NATSOptionsTest(unittest.TestCase):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 AsyncClient([address], nats=options)
 
+    def test_subjects_carry_namespace_and_group(self):
+        options = NATSOptions(
+            "ca.pem", "cert.pem", "key.pem", subject="confhub.client.v2.edge-01"
+        )
+        alpha = Key("demo", namespace="fleet", group="edge-01")
+        beta = Key("demo", namespace="fleet", group="edge-02")
+        self.assertEqual(
+            options.request_subject(alpha),
+            "confhub.client.v2.edge-01.read.fleet.edge-01",
+        )
+        self.assertEqual(
+            options.reply_subject(alpha, "nonce"),
+            "confhub.reply.v2.edge-01.read.fleet.edge-01.nonce",
+        )
+        self.assertNotEqual(options.request_subject(alpha), options.request_subject(beta))
+        self.assertNotEqual(
+            options.reply_subject(alpha, "nonce"), options.reply_subject(beta, "nonce")
+        )
+
     def test_rejects_nats_credentials(self):
-        options = NATSOptions("ca.pem", "cert.pem", "key.pem", app="app")
+        options = NATSOptions("ca.pem", "cert.pem", "key.pem")
         for credentials in (
             {"account": "reader"},
             {"username": "reader"},
@@ -176,8 +197,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.root / "ca.pem",
             self.root / "client.pem",
             self.root / "client.key",
-            app="app",
-            subject="custom.confhub",
+            subject="confhub.client.v2.test",
             poll_interval=0.1,
         )
         self.config = self.root / f"nats-{self.port}.conf"
@@ -223,7 +243,9 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         context.load_cert_chain(self.options.cert_file, self.options.key_file)
         connection = await nats.connect(self.address, tls=context)
         self.addAsyncCleanup(connection.close)
-        await connection.subscribe("custom.confhub.app", cb=callback(connection))
+        await connection.subscribe(
+            f"{self.options.subject}.read.>", cb=callback(connection)
+        )
         await connection.flush()
         return connection
 
@@ -252,8 +274,10 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             ) as client:
                 self.assertEqual(await client.get(key), live)
                 request = await requests.get()
-                self.assertEqual(request["key"], key.to_dict())
+                self.assertEqual(request["op"], "get")
+                self.assertEqual(request["data_id"], key.name)
                 self.assertEqual(request["tags"]["app"], "demo")
+                self.assertEqual(set(request), {"op", "data_id", "tags"})
                 current = None
                 self.assertEqual((await client.get(key)).source, "memory")
                 events = asyncio.Queue()
@@ -277,7 +301,8 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(len(replies), 5)
                 for subject in replies:
                     self.assertRegex(
-                        subject, r"^_INBOX\.confhub\.app\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"
+                        subject,
+                        r"^confhub\.reply\.v2\.test\.read\.public\.DEFAULT_GROUP\.[0-9a-f]{24}$",
                     )
             with self.assertRaises(Closed):
                 await client.get(key)
@@ -336,6 +361,10 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await asyncio.wait_for(events.get(), 1), current)
         self.assertTrue(requests)
         for request in requests:
+            self.assertEqual(request["op"], "get")
+            self.assertEqual(request["data_id"], key.name)
+            self.assertNotIn("namespace", request)
+            self.assertNotIn("group", request)
             self.assertNotIn("account", request)
             self.assertNotIn("username", request)
             self.assertNotIn("password", request)
@@ -368,8 +397,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         shutil.copyfile(self.root / "client-alt.key", copy_key)
         for isolated in (
             copied,
-            replace(self.options, app="different"),
-            replace(self.options, subject="other.subject"),
+            replace(self.options, subject="confhub.client.v2.other"),
         ):
             async with AsyncClient([self.address], nats=isolated, cache_dir=cache_dir) as client:
                 with self.assertRaises(Unavailable):
@@ -425,7 +453,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 await self.stop_broker(self.process)
                 self.config.write_text(
                     base + f'authorization {{ users: [{{ user: "{identity}"; '
-                    f'permissions: {{ publish: {{ deny: ["{self.options.request_subject}"] }} }}'
+                    f'permissions: {{ publish: {{ deny: ["{self.options.request_subject(key)}"] }} }}'
                     " }] }\n"
                 )
                 await self.start_broker()

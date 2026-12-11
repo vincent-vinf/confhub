@@ -25,7 +25,6 @@ func (c *Client) initCache(directory string) error {
 		Tags            string
 		Transport       string `json:",omitempty"`
 		Subject         string `json:",omitempty"`
-		Inbox           string `json:",omitempty"`
 		CertFingerprint string `json:",omitempty"`
 		// HTTP cache entries stay separated by the account they were read for.
 		Username string `json:",omitempty"`
@@ -33,7 +32,6 @@ func (c *Client) initCache(directory string) error {
 	if c.nats != nil {
 		identity.Transport = "nats"
 		identity.Subject = c.nats.subject
-		identity.Inbox = c.nats.inboxPrefix
 		identity.CertFingerprint = c.nats.certFingerprint
 	} else if c.credentials != nil {
 		identity.Username = c.credentials.username

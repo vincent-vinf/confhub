@@ -2,8 +2,10 @@ package confhub
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,38 +22,41 @@ import (
 )
 
 const (
-	defaultNATSSubject  = "confhub.client.v1.get"
+	defaultNATSSubject  = "confhub.client.v2"
 	maxNATSRequestBytes = 256 << 10
 	maxNATSSubjectBytes = 128
+	// requestToken separates reads from any future write channel and is the
+	// token the broker ACL grants to a configuration group.
+	requestToken = "read"
 )
 
 var (
-	natsAppPattern     = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	// A namespace or group has to survive as exactly one subject token.
+	natsKeyToken       = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	natsSubjectPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
 )
 
 // NATSOptions configures verified mutual TLS and polling for the NATS transport.
-// App is required. CAFile, CertFile and KeyFile name PEM files and are consumed
-// only by ConnectNATS; New borrows an existing connection and never dials.
+// CAFile, CertFile and KeyFile name PEM files and are consumed only by
+// ConnectNATS; New borrows an existing connection and never dials.
 type NATSOptions struct {
 	CAFile, CertFile, KeyFile string
-	// App identifies the trust group and determines the reply inbox prefix.
-	App string
-	// Subject is the request prefix (default confhub.client.v1.get). The SDK
-	// appends App as the final subject token.
+	// Subject is the request prefix shared with the site, for example
+	// "confhub.client.v2.edge-01". A read appends read.<namespace>.<group>, so
+	// the broker decides which groups this identity may ask for.
 	Subject string
 	// PollInterval defaults to 2 seconds and must be at least 100 milliseconds.
 	PollInterval time.Duration
 }
 
 type natsTransport struct {
-	conn        *nats.Conn
-	app         string
-	inboxPrefix string
-	subject     string
-	// digestSubject asks only for revisions, so a poll does not transfer content.
-	digestSubject string
-	// digestOff latches when the server has no digest responder (older server).
+	conn *nats.Conn
+	// subject is the request prefix; every read builds its own group subject.
+	subject string
+	// replyPrefix is the same prefix with confhub.client swapped for
+	// confhub.reply, so replies stay inside the site's reply space.
+	replyPrefix string
+	// digestOff latches when the server has no digest responder.
 	digestOff bool
 	// Fingerprint the leaf DER rather than the file path or PEM encoding.
 	certFingerprint string
@@ -116,14 +121,14 @@ func (d *natsDialer) Dial(network, address string) (net.Conn, error) {
 // applies defaults. ConnectNATS and New share it, so a borrowed connection is
 // held to the same subject and interval rules as a freshly dialed one.
 func normalizeNATSOptions(options NATSOptions) (NATSOptions, error) {
-	if !natsAppPattern.MatchString(options.App) {
-		return NATSOptions{}, fmt.Errorf("confhub: NATS app must be 1 to 64 letters, digits, underscores or hyphens")
-	}
 	if options.Subject == "" {
 		options.Subject = defaultNATSSubject
 	}
 	if !literalNATSSubject(options.Subject) {
 		return NATSOptions{}, fmt.Errorf("confhub: NATS subject must be at most %d bytes, use literal tokens (letters, digits, _ or -), and not start with _INBOX.", maxNATSSubjectBytes)
+	}
+	if !strings.HasPrefix(options.Subject, "confhub.client") {
+		return NATSOptions{}, fmt.Errorf(`confhub: NATS subject must start with "confhub.client"`)
 	}
 	if options.PollInterval == 0 {
 		options.PollInterval = 2 * time.Second
@@ -134,14 +139,31 @@ func normalizeNATSOptions(options NATSOptions) (NATSOptions, error) {
 	return options, nil
 }
 
-// natsInboxPrefix is the only reply prefix the broker-side responder accepts
-// for an app, so every connection used with New must carry it.
-func natsInboxPrefix(app string) string { return "_INBOX.confhub." + app }
+// replyPrefixFor mirrors the server: confhub.client.<rest> is answered on
+// confhub.reply.<rest>, which keeps each site's replies in its own space.
+func replyPrefixFor(subject string) string {
+	rest, _ := strings.CutPrefix(subject, "confhub.client")
+	return "confhub.reply" + rest
+}
 
-// ConnectNATS dials the brokers with verified mutual TLS and the per-app reply
-// inbox. The caller owns the returned connection and must share it: one
-// connection per App, handed to New through Options.Conn. ConfHub never dials
-// on its own, so a process decides how many connections it needs.
+// keyToken reports whether a namespace or group can travel as one subject token.
+func keyToken(value string) bool { return natsKeyToken.MatchString(value) }
+
+// nonce returns a reply token that is unique per request and needs no escaping.
+func nonce() string {
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		// A duplicate reply subject only collapses concurrent requests; the
+		// caller still sees either answer, never another key's content.
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+// ConnectNATS dials the brokers with verified mutual TLS. The caller owns the
+// returned connection and must share it: one connection per identity, handed to
+// New through Options.Conn. ConfHub never dials on its own, so a process decides
+// how many connections it needs.
 func ConnectNATS(ctx context.Context, addresses []string, timeout time.Duration, options NATSOptions) (*nats.Conn, error) {
 	options, err := normalizeNATSOptions(options)
 	if err != nil {
@@ -182,7 +204,7 @@ func ConnectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 	conn, err := nats.Connect(strings.Join(normalized, ","), nats.Secure(tlsConfig),
 		nats.SetCustomDialer(dialer), nats.SkipHostLookup(), nats.Timeout(timeout),
 		nats.MaxReconnects(-1), nats.RetryOnFailedConnect(true), nats.ReconnectBufSize(-1),
-		nats.CustomInboxPrefix(natsInboxPrefix(options.App)), nats.Name("confhub."+options.App))
+		nats.Name("confhub"))
 	if err != nil {
 		return nil, fmt.Errorf("confhub: connect NATS: %w", err)
 	}
@@ -202,17 +224,12 @@ func newNATSTransport(conn *nats.Conn, options NATSOptions) (*natsTransport, err
 	if err != nil {
 		return nil, err
 	}
-	inboxPrefix := natsInboxPrefix(options.App)
-	if conn.Opts.InboxPrefix != inboxPrefix {
-		return nil, fmt.Errorf("confhub: NATS connection inbox prefix must be %q; connect with ConnectNATS or nats.CustomInboxPrefix", inboxPrefix)
-	}
 	var fingerprint string
 	if tlsOptions := conn.Opts.TLSConfig; tlsOptions != nil && len(tlsOptions.Certificates) > 0 && len(tlsOptions.Certificates[0].Certificate) > 0 {
 		fingerprint = digest(tlsOptions.Certificates[0].Certificate[0])
 	}
 	return &natsTransport{
-		conn: conn, app: options.App, inboxPrefix: inboxPrefix, subject: options.Subject + "." + options.App,
-		digestSubject:   options.Subject + ".digest." + options.App,
+		conn: conn, subject: options.Subject, replyPrefix: replyPrefixFor(options.Subject),
 		certFingerprint: fingerprint, pollInterval: options.PollInterval,
 	}, nil
 }
@@ -232,39 +249,83 @@ func natsDenial(err error) error {
 }
 
 func (t *natsTransport) get(ctx context.Context, key Key, tags string) (Snapshot, error) {
-	request, err := json.Marshal(struct {
-		Key  Key             `json:"key"`
-		Tags json.RawMessage `json:"tags"`
-	}{key, json.RawMessage(tags)})
+	payload, err := json.Marshal(struct {
+		Op     string          `json:"op"`
+		DataID string          `json:"data_id"`
+		Tags   json.RawMessage `json:"tags,omitempty"`
+	}{"get", key.Name, json.RawMessage(tags)})
 	if err != nil {
 		return Snapshot{}, ErrBadRequest
 	}
-	if len(request) > maxNATSRequestBytes {
-		return Snapshot{}, ErrTooLarge
+	data, err := t.request(ctx, key, payload)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	if limit := t.conn.MaxPayload(); limit > 0 && int64(len(request)) > limit {
-		return Snapshot{}, ErrTooLarge
+	return decodeNATSReply(key, data, t.conn.MaxPayload())
+}
+
+// request publishes one read on the subject of the key's namespace and group and
+// waits on a reply subject inside the same group. The broker decides whether this
+// identity may use either side.
+func (t *natsTransport) request(ctx context.Context, key Key, payload []byte) ([]byte, error) {
+	if !keyToken(key.Namespace) || !keyToken(key.Group) {
+		return nil, ErrBadRequest
+	}
+	if len(payload) > maxNATSRequestBytes {
+		return nil, ErrTooLarge
+	}
+	if limit := t.conn.MaxPayload(); limit > 0 && int64(len(payload)) > limit {
+		return nil, ErrTooLarge
 	}
 	if ctx.Err() != nil || !t.conn.IsConnected() {
 		if denial := natsDenial(t.conn.LastError()); denial != nil {
-			return Snapshot{}, denial
+			return nil, denial
 		}
-		return Snapshot{}, ErrUnavailable
+		return nil, ErrUnavailable
 	}
-	msg, err := t.conn.RequestWithContext(ctx, t.subject, request)
-	if errors.Is(err, nats.ErrMaxPayload) {
-		return Snapshot{}, ErrTooLarge
-	}
+	subject := t.subject + "." + requestToken + "." + key.Namespace + "." + key.Group
+	reply := t.replyPrefix + "." + requestToken + "." + key.Namespace + "." + key.Group + "." + nonce()
+	sub, err := t.conn.SubscribeSync(reply)
 	if err != nil {
+		// A denied reply subject is an authorization answer, not an outage.
 		if denial := natsDenial(err); denial != nil {
-			return Snapshot{}, denial
+			return nil, denial
+		}
+		return nil, ErrUnavailable
+	}
+	defer func() { _ = sub.Unsubscribe() }()
+	if err := t.conn.PublishRequest(subject, reply, payload); err != nil {
+		if denial := natsDenial(err); denial != nil {
+			return nil, denial
+		}
+		return nil, ErrUnavailable
+	}
+	if err := t.conn.FlushWithContext(ctx); err != nil {
+		if denial := natsDenial(err); denial != nil {
+			return nil, denial
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, ErrUnavailable
+	}
+	msg, err := sub.NextMsgWithContext(ctx)
+	if err != nil {
+		if errors.Is(err, nats.ErrMaxPayload) {
+			return nil, ErrTooLarge
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if denial := natsDenial(err); denial != nil {
+			return nil, denial
 		}
 		if denial := natsDenial(t.conn.LastError()); denial != nil {
-			return Snapshot{}, denial
+			return nil, denial
 		}
-		return Snapshot{}, ErrUnavailable
+		return nil, ErrUnavailable
 	}
-	return decodeNATSReply(key, msg.Data, t.conn.MaxPayload())
+	return msg.Data, nil
 }
 
 // The broker's negotiated max_payload is the only reply-size policy.
@@ -299,48 +360,27 @@ func decodeNATSReply(key Key, data []byte, limit int64) (Snapshot, error) {
 	}
 }
 
-// digest asks for the revisions of up to maxDigestKeys keys at once: one small
-// request per chunk instead of one full configuration per key.
-func (t *natsTransport) digest(ctx context.Context, keys []Key, tags string) ([]digestEntry, error) {
-	request, err := json.Marshal(struct {
-		Keys []Key           `json:"keys"`
-		Tags json.RawMessage `json:"tags,omitempty"`
-	}{keys, json.RawMessage(tags)})
+// digest asks for the revisions of up to maxDigestKeys keys of one group: one
+// small request per chunk instead of one full configuration per key. Every key
+// travels on the same group subject, so the same ACL answers both operations.
+func (t *natsTransport) digest(ctx context.Context, namespace, group string, names []string, tags string) ([]digestEntry, error) {
+	payload, err := json.Marshal(struct {
+		Op      string          `json:"op"`
+		DataIDs []string        `json:"data_ids"`
+		Tags    json.RawMessage `json:"tags,omitempty"`
+	}{"digest", names, json.RawMessage(tags)})
 	if err != nil {
 		return nil, ErrBadRequest
 	}
-	if len(request) > maxNATSRequestBytes {
-		return nil, ErrTooLarge
-	}
-	if limit := t.conn.MaxPayload(); limit > 0 && int64(len(request)) > limit {
-		return nil, ErrTooLarge
-	}
-	if ctx.Err() != nil || !t.conn.IsConnected() {
-		if denial := natsDenial(t.conn.LastError()); denial != nil {
-			return nil, denial
-		}
-		return nil, ErrUnavailable
-	}
-	msg, err := t.conn.RequestWithContext(ctx, t.digestSubject, request)
-	if errors.Is(err, nats.ErrNoResponders) {
-		return nil, errDigestUnsupported
-	}
-	if errors.Is(err, nats.ErrMaxPayload) {
-		return nil, ErrTooLarge
-	}
+	key := Key{Namespace: namespace, Group: group}
+	data, err := t.request(ctx, key, payload)
 	if err != nil {
-		if denial := natsDenial(err); denial != nil {
-			return nil, denial
-		}
-		if denial := natsDenial(t.conn.LastError()); denial != nil {
-			return nil, denial
-		}
-		return nil, ErrUnavailable
+		return nil, err
 	}
-	return decodeDigestReply(keys, msg.Data, t.conn.MaxPayload())
+	return decodeDigestReply(names, data, t.conn.MaxPayload())
 }
 
-func decodeDigestReply(keys []Key, data []byte, limit int64) ([]digestEntry, error) {
+func decodeDigestReply(names []string, data []byte, limit int64) ([]digestEntry, error) {
 	if limit > 0 && int64(len(data)) > limit {
 		return nil, ErrTooLarge
 	}
@@ -353,7 +393,7 @@ func decodeDigestReply(keys []Key, data []byte, limit int64) ([]digestEntry, err
 	}
 	switch reply.Status {
 	case "ok":
-		if len(reply.Entries) != len(keys) {
+		if len(reply.Entries) != len(names) {
 			return nil, ErrUnavailable
 		}
 		return reply.Entries, nil
@@ -405,40 +445,52 @@ func (c *Client) refreshSubscriptions() {
 		return
 	}
 	if !c.nats.digestOff {
-		keys := make([]Key, 0, len(subs))
+		// One digest request per group: the broker decides per group, and a
+		// request may not span two of them.
+		groups := map[[2]string][]Key{}
 		for key := range subs {
-			keys = append(keys, key)
+			id := [2]string{key.Namespace, key.Group}
+			groups[id] = append(groups[id], key)
 		}
-		sort.Slice(keys, func(i, j int) bool {
-			if keys[i].Namespace != keys[j].Namespace {
-				return keys[i].Namespace < keys[j].Namespace
+		order := make([][2]string, 0, len(groups))
+		for id := range groups {
+			order = append(order, id)
+		}
+		sort.Slice(order, func(i, j int) bool {
+			if order[i][0] != order[j][0] {
+				return order[i][0] < order[j][0]
 			}
-			if keys[i].Group != keys[j].Group {
-				return keys[i].Group < keys[j].Group
-			}
-			return keys[i].Name < keys[j].Name
+			return order[i][1] < order[j][1]
 		})
-		for start := 0; start < len(keys) && !c.nats.digestOff; start += maxDigestKeys {
-			end := start + maxDigestKeys
-			if end > len(keys) {
-				end = len(keys)
-			}
-			chunk := keys[start:end]
-			entries, err := c.nats.digest(c.ctx, chunk, c.tags)
-			switch {
-			case errors.Is(err, errDigestUnsupported), errors.Is(err, ErrForbidden), errors.Is(err, ErrUnauthorized), errors.Is(err, ErrBadRequest):
-				// A broker ACL that predates the subject denies the publish or the
-				// answer; per-key reads still work, so fall back instead of losing
-				// the subscription.
-				c.nats.digestOff = true
-			case err != nil:
-				if !errors.Is(err, ErrUnavailable) && c.ctx.Err() == nil {
-					c.report(err)
+		for _, id := range order {
+			keys := groups[id]
+			sort.Slice(keys, func(i, j int) bool { return keys[i].Name < keys[j].Name })
+			for start := 0; start < len(keys) && !c.nats.digestOff; start += maxDigestKeys {
+				end := start + maxDigestKeys
+				if end > len(keys) {
+					end = len(keys)
 				}
-			default:
-				for i, key := range chunk {
-					if c.stale(key, entries[i]) {
-						c.refreshOne(key)
+				chunk := keys[start:end]
+				names := make([]string, 0, len(chunk))
+				for _, key := range chunk {
+					names = append(names, key.Name)
+				}
+				entries, err := c.nats.digest(c.ctx, id[0], id[1], names, c.tags)
+				switch {
+				case errors.Is(err, errDigestUnsupported), errors.Is(err, ErrBadRequest):
+					// The server predates the digest operation. Both operations travel on
+					// the same subject, so a group that is denied here is denied for a
+					// full read too; only an unknown operation is worth falling back on.
+					c.nats.digestOff = true
+				case err != nil:
+					if !errors.Is(err, ErrUnavailable) && c.ctx.Err() == nil {
+						c.report(err)
+					}
+				default:
+					for i, key := range chunk {
+						if c.stale(key, entries[i]) {
+							c.refreshOne(key)
+						}
 					}
 				}
 			}

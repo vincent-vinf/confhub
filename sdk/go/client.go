@@ -31,13 +31,14 @@ type Options struct {
 	// CacheDir enables private, atomic disk snapshots. Empty disables persistence.
 	CacheDir string
 	// NATS selects NATS instead of HTTP and WebSocket. It only describes the
-	// transport settings (app, subject, poll interval); the connection itself is
-	// borrowed through Conn.
+	// transport settings (site subject prefix, poll interval); the connection
+	// itself is borrowed through Conn.
 	NATS *NATSOptions
-	// Conn is a caller-owned NATS connection created with ConnectNATS (or any
-	// connection whose inbox prefix is _INBOX.confhub.<App>). The client never
-	// dials and never closes it, so one connection serves every client in a
-	// process and survives their shutdown. Requires NATS.
+	// Conn is a caller-owned NATS connection created with ConnectNATS. The client
+	// never dials and never closes it, so one connection serves every client in a
+	// process and survives their shutdown. Requires NATS. Its certificate decides
+	// which configuration groups this process may read; the client does not ask
+	// for anything else.
 	Conn *nats.Conn
 }
 

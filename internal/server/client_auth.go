@@ -16,7 +16,6 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/sync/singleflight"
 
-	"github.com/vincent-vinf/confhub/internal/clientnats"
 	"github.com/vincent-vinf/confhub/internal/config"
 	"github.com/vincent-vinf/confhub/internal/storage"
 )
@@ -348,21 +347,9 @@ func (s *Server) clientAllowed(c *gin.Context, namespace, group string) bool {
 	return !ok || user.Allows("config.read", namespace, group)
 }
 
-// ClientNATSConfig authorizes the local user bound to a broker-ACL-protected
-// app. ClientAuth controls only HTTP/WS; NATS has no anonymous access mode.
-func (s *Server) ClientNATSConfig(ctx context.Context, key config.Key, tags map[string]string, userID string) (config.Effective, error) {
-	if userID == "" {
-		return config.Effective{}, clientnats.ErrUnauthorized
-	}
-	user, err := s.clientUsers.user(ctx, s.store, userID)
-	if errors.Is(err, config.ErrNotFound) || err == nil && !user.Enabled {
-		return config.Effective{}, clientnats.ErrUnauthorized
-	}
-	if err != nil {
-		return config.Effective{}, err
-	}
-	if !user.Allows("config.read", key.Namespace, key.Group) {
-		return config.Effective{}, clientnats.ErrForbidden
-	}
+// ClientNATSConfig serves a business read that already passed the broker ACL.
+// The request subject fixed the namespace and group, so broker permissions are
+// the only authority for NATS clients; account grants still govern HTTP/WS.
+func (s *Server) ClientNATSConfig(ctx context.Context, key config.Key, tags map[string]string) (config.Effective, error) {
 	return s.ClientConfig(ctx, key, tags)
 }

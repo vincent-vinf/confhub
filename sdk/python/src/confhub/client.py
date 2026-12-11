@@ -116,7 +116,6 @@ class AsyncClient:
                 [
                     "nats",
                     options.subject,
-                    options.inbox_prefix,
                     self._nats.cert_fingerprint,
                 ]
             )
