@@ -70,7 +70,7 @@ class AsyncClient:
         if isinstance(addresses, str) or not addresses or timeout <= 0:
             raise ValueError("server addresses and a positive timeout are required")
         if nats is not None and (account or username or password):
-            raise ValueError("ConfHub credentials are not supported with NATS; use mTLS")
+            raise ValueError("ConfHub HTTP credentials are not supported with NATS; use NATSOptions")
         name = username or account
         if account and username and account != username:
             raise ValueError("account and username must match")
@@ -114,9 +114,9 @@ class AsyncClient:
             options = self._nats.options
             identity = json.dumps(
                 [
-                    "nats",
+                    "nats-password-v2",
                     options.subject,
-                    self._nats.cert_fingerprint,
+                    options.user,
                 ]
             )
             cache_scope = (*cache_scope, identity)
@@ -198,11 +198,8 @@ class AsyncClient:
         if self._nats is None:
             return await self._get_http(key)
         self._check_loop()
-        try:
-            value = await self._nats.get(key, self._tags)
-        except Unavailable:
-            return await self._cached(key)
-        return await self._accept_online(value)
+        # A cached snapshot cannot confirm current broker authentication or ACLs.
+        return await self._accept_online(await self._nats.get(key, self._tags))
 
     async def _accept_online(self, value: Snapshot) -> Snapshot:
         value = await self._accept(value)

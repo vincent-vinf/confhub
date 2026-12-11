@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import socket
-import ssl
 import subprocess
 import tempfile
 import unittest
@@ -38,10 +37,15 @@ def reply(status: str, snapshot: Snapshot | None = None) -> bytes:
 
 class NATSOptionsTest(unittest.TestCase):
     def test_validation(self):
-        options = NATSOptions("ca.pem", "cert.pem", "key.pem")
+        options = NATSOptions("reader", "test-password")
         self.assertEqual(options.subject, "confhub.client.v2")
         self.assertEqual(options.reply_prefix, "confhub.reply.v2")
         self.assertEqual(options.poll_interval, 2)
+        self.assertNotIn("test-password", repr(options))
+        for field in ("user", "password"):
+            for invalid in ("", " \t\n", None):
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                    replace(options, **{field: invalid})
         key = Key("demo")
         self.assertEqual(
             options.request_subject(key), "confhub.client.v2.read.public.DEFAULT_GROUP"
@@ -50,7 +54,7 @@ class NATSOptionsTest(unittest.TestCase):
             options.reply_subject(key, "nonce"),
             r"^confhub\.reply\.v2\.read\.public\.DEFAULT_GROUP\.nonce$",
         )
-        site = NATSOptions("ca.pem", "cert.pem", "key.pem", subject="confhub.client.v2.edge-01")
+        site = NATSOptions("reader", "test-password", subject="confhub.client.v2.edge-01")
         self.assertEqual(site.reply_prefix, "confhub.reply.v2.edge-01")
         longest = "confhub.client" + "a" * (128 - len("confhub.client"))
         self.assertEqual(len(longest), 128)
@@ -76,21 +80,21 @@ class NATSOptionsTest(unittest.TestCase):
                 replace(options, poll_interval=interval)
         for address in (
             "broker:4222",
-            "nats://broker:4222",
+            "tls://broker:4222",
             "https://broker:4222",
-            "tls://@broker:4222",
-            "tls://user:pass@broker:4222",
-            "tls://broker:0",
-            "tls://broker:65536",
-            "tls://broker:4222?",
-            "tls://broker:4222/path",
+            "nats://@broker:4222",
+            "nats://user:pass@broker:4222",
+            "nats://broker:0",
+            "nats://broker:65536",
+            "nats://broker:4222?",
+            "nats://broker:4222/path",
         ):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 AsyncClient([address], nats=options)
 
     def test_subjects_carry_namespace_and_group(self):
         options = NATSOptions(
-            "ca.pem", "cert.pem", "key.pem", subject="confhub.client.v2.edge-01"
+            "reader", "test-password", subject="confhub.client.v2.edge-01"
         )
         alpha = Key("demo", namespace="fleet", group="edge-01")
         beta = Key("demo", namespace="fleet", group="edge-02")
@@ -107,8 +111,8 @@ class NATSOptionsTest(unittest.TestCase):
             options.reply_subject(alpha, "nonce"), options.reply_subject(beta, "nonce")
         )
 
-    def test_rejects_nats_credentials(self):
-        options = NATSOptions("ca.pem", "cert.pem", "key.pem")
+    def test_rejects_http_credentials_in_nats_mode(self):
+        options = NATSOptions("reader", "test-password")
         for credentials in (
             {"account": "reader"},
             {"username": "reader"},
@@ -116,12 +120,12 @@ class NATSOptionsTest(unittest.TestCase):
             {"username": "reader", "password": "secret"},
         ):
             with self.subTest(fields=tuple(credentials)), self.assertRaises(ValueError):
-                AsyncClient(["tls://broker:4222"], nats=options, **credentials)
+                AsyncClient(["nats://broker:4222"], nats=options, **credentials)
 
 
 @unittest.skipUnless(
-    importlib.util.find_spec("nats") and shutil.which("nats-server") and shutil.which("openssl"),
-    "requires confhub-sdk[nats], nats-server and openssl",
+    importlib.util.find_spec("nats") and shutil.which("nats-server"),
+    "requires confhub-sdk[nats], nats-server",
 )
 class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -130,84 +134,36 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.root = Path(directory.name)
 
-        def openssl(*args):
-            subprocess.run(["openssl", *args], cwd=cls.root, check=True, capture_output=True)
-
-        for ca in ("ca", "wrong"):
-            openssl(
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "1",
-                "-subj",
-                f"/CN={ca}",
-                "-addext",
-                "keyUsage=critical,keyCertSign,cRLSign",
-                "-keyout",
-                f"{ca}.key",
-                "-out",
-                f"{ca}.pem",
-            )
-        for name in ("server", "client", "client-alt"):
-            openssl(
-                "req",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-subj",
-                f"/CN={name}",
-                "-keyout",
-                f"{name}.key",
-                "-out",
-                f"{name}.csr",
-            )
-            ext = cls.root / f"{name}.ext"
-            ext.write_text(
-                "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n"
-                if name == "server"
-                else "extendedKeyUsage=clientAuth\n"
-            )
-            openssl(
-                "x509",
-                "-req",
-                "-in",
-                f"{name}.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-days",
-                "1",
-                "-extfile",
-                ext.name,
-                "-out",
-                f"{name}.pem",
-            )
-
     async def asyncSetUp(self):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.port = sock.getsockname()[1]
-        self.address = f"tls://127.0.0.1:{self.port}"
+        self.address = f"nats://127.0.0.1:{self.port}"
         self.options = NATSOptions(
-            self.root / "ca.pem",
-            self.root / "client.pem",
-            self.root / "client.key",
-            subject="confhub.client.v2.test",
-            poll_interval=0.1,
+            "reader", "test-password", subject="confhub.client.v2.test", poll_interval=0.1
         )
         self.config = self.root / f"nats-{self.port}.conf"
-        self.config.write_text(
-            f"listen: 127.0.0.1:{self.port}\n"
-            "max_payload: 1048576\n"
-            f'tls {{ cert_file: "{self.root / "server.pem"}"; key_file: "{self.root / "server.key"}"; '
-            f'ca_file: "{self.root / "ca.pem"}"; verify: true; min_version: "1.2" }}\n'
-        )
+        self.configure_broker()
         await self.start_broker()
+
+    def configure_broker(
+        self, *, password="test-password", deny_publish=None, deny_subscribe=None,
+        anonymous=False,
+    ):
+        config = f"listen: 127.0.0.1:{self.port}\nmax_payload: 1048576\n"
+        if not anonymous:
+            deny = ";".join(
+                f'{op}: {{ deny: ["{subject}"] }}'
+                for op, subject in (("publish", deny_publish), ("subscribe", deny_subscribe))
+                if subject is not None
+            )
+            permissions = f" permissions: {{ {deny} }}" if deny else ""
+            config += (
+                'authorization { users: ['
+                f'{{ user: "reader"; password: "{password}";{permissions} }},'
+                '{ user: "responder"; password: "responder-test" } ] }\n'
+            )
+        self.config.write_text(config)
 
     async def start_broker(self):
         self.process = await asyncio.create_subprocess_exec(
@@ -239,9 +195,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
     async def responder(self, callback):
         import nats
 
-        context = ssl.create_default_context(cafile=self.options.ca_file)
-        context.load_cert_chain(self.options.cert_file, self.options.key_file)
-        connection = await nats.connect(self.address, tls=context)
+        connection = await nats.connect(self.address, user="responder", password="responder-test")
         self.addAsyncCleanup(connection.close)
         await connection.subscribe(
             f"{self.options.subject}.read.>", cb=callback(connection)
@@ -279,7 +233,9 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(request["tags"]["app"], "demo")
                 self.assertEqual(set(request), {"op", "data_id", "tags"})
                 current = None
-                self.assertEqual((await client.get(key)).source, "memory")
+                with self.assertRaises(Unavailable):
+                    await client.get(key)
+                current = live
                 events = asyncio.Queue()
 
                 async def callback(value):
@@ -382,26 +338,27 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             return handler
 
         await self.responder(respond)
-        copy_cert = self.root / "copied-cert.pem"
-        copy_key = self.root / "copied-cert.key"
-        shutil.copyfile(self.options.cert_file, copy_cert)
-        shutil.copyfile(self.options.key_file, copy_key)
-        copied = replace(self.options, cert_file=copy_cert, key_file=copy_key)
-        cache_dir = self.root / "cache"
+        cache_dir = self.root / f"cache-{self.port}"
         async with AsyncClient([self.address], nats=self.options, cache_dir=cache_dir) as client:
             self.assertEqual(await client.get(key), live)
-        answer = False
-        async with AsyncClient([self.address], nats=copied, cache_dir=cache_dir) as client:
-            self.assertEqual(await client.get(key), live.with_source("disk"))
-        shutil.copyfile(self.root / "client-alt.pem", copy_cert)
-        shutil.copyfile(self.root / "client-alt.key", copy_key)
-        for isolated in (
-            copied,
-            replace(self.options, subject="confhub.client.v2.other"),
+            root = client._disk._root
+            self.assertTrue(client._disk._file(key).is_file())
+            answer = False
+            with self.assertRaises(Unavailable):
+                await client.get(key)
+        async with AsyncClient([self.address], nats=self.options, cache_dir=cache_dir) as client:
+            with self.assertRaises(Unavailable):
+                await client.get(key)
+        for addresses, options, same_root in (
+            ([self.address], replace(self.options, password="rotated"), True),
+            ([self.address], replace(self.options, user="another-user"), False),
+            ([self.address], replace(self.options, subject="confhub.client.v2.other"), False),
+            (["nats://127.0.0.1:1"], self.options, False),
         ):
-            async with AsyncClient([self.address], nats=isolated, cache_dir=cache_dir) as client:
-                with self.assertRaises(Unavailable):
-                    await client.get(key)
+            async with AsyncClient(addresses, nats=options, cache_dir=cache_dir) as client:
+                self.assertEqual(client._disk._root == root, same_root)
+        for other_key in (Key("another"), Key("demo", group="other"), Key("demo", namespace="other")):
+            self.assertNotEqual(client._disk._file(key), client._disk._file(other_key))
 
     async def test_rejects_bad_envelopes_and_enforces_reply_limit(self):
         key = Key("demo")
@@ -447,15 +404,15 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         async with AsyncClient([self.address], nats=self.options, cache_dir=cache_dir) as client:
             self.assertEqual(await client.get(key), live)
 
-        base = self.config.read_text().replace("verify: true", "verify_and_map: true")
-        for identity, error in (("CN=unmapped", Unauthorized), ("CN=client", Forbidden)):
-            with self.subTest(identity=identity):
+        for settings, error in (
+            ({"password": "rotated"}, Unauthorized),
+            ({"deny_publish": self.options.request_subject(key)}, Forbidden),
+            ({"deny_subscribe": self.options.reply_subject(key, "*")}, Forbidden),
+            ({"anonymous": True}, Unauthorized),
+        ):
+            with self.subTest(error=error, fields=tuple(settings)):
                 await self.stop_broker(self.process)
-                self.config.write_text(
-                    base + f'authorization {{ users: [{{ user: "{identity}"; '
-                    f'permissions: {{ publish: {{ deny: ["{self.options.request_subject(key)}"] }} }}'
-                    " }] }\n"
-                )
+                self.configure_broker(**settings)
                 await self.start_broker()
                 async with AsyncClient(
                     [self.address], nats=self.options, cache_dir=cache_dir, timeout=0.5
@@ -463,15 +420,39 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(error):
                         await client.get(key)
 
-    async def test_verifies_private_ca_and_broker_name(self):
-        for address, options in (
-            (self.address, replace(self.options, ca_file=self.root / "wrong.pem")),
-            (f"tls://localhost:{self.port}", self.options),
-        ):
-            with self.subTest(address=address), self.assertLogs("nats.aio.client", "ERROR"):
-                async with AsyncClient([address], timeout=0.4, nats=options) as client:
-                    with self.assertRaises(Unavailable):
-                        await client.get(Key("demo"))
+    async def test_reconnect_with_rotated_password_does_not_serve_warm_memory(self):
+        key = Key("demo")
+        value = Snapshot(key, 1, "id", 1, 1, "private", "text")
+
+        def respond(connection):
+            async def handler(message):
+                await connection.publish(message.reply, reply("ok", value))
+
+            return handler
+
+        responder = await self.responder(respond)
+        async with AsyncClient([self.address], nats=self.options, timeout=0.5) as client:
+            self.assertEqual(await client.get(key), value)
+            await responder.close()
+            await self.stop_broker(self.process)
+            self.configure_broker(password="rotated")
+            await self.start_broker()
+            await self.responder(respond)
+            deadline = asyncio.get_running_loop().time() + 8
+            while True:
+                try:
+                    await client.get(key)
+                except Unauthorized:
+                    break
+                except Unavailable:
+                    self.assertLess(asyncio.get_running_loop().time(), deadline)
+                    await asyncio.sleep(0.1)
+                else:
+                    self.fail("reconnect returned a configuration with revoked credentials")
+        async with AsyncClient(
+            [self.address], nats=replace(self.options, password="rotated")
+        ) as client:
+            self.assertEqual(await client.get(key), value)
 
     async def test_reconnects_and_close_interrupts_a_pull(self):
         key = Key("demo")
@@ -494,9 +475,13 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             await self.start_broker()
             await self.responder(respond)
             deadline = asyncio.get_running_loop().time() + 8
-            while (await client.get(key)).source != "online":
-                self.assertLess(asyncio.get_running_loop().time(), deadline)
-                await asyncio.sleep(0.1)
+            while True:
+                try:
+                    self.assertEqual(await client.get(key), value)
+                    break
+                except Unavailable:
+                    self.assertLess(asyncio.get_running_loop().time(), deadline)
+                    await asyncio.sleep(0.1)
             answer = False
             seen.clear()
             pull = asyncio.create_task(client.get(key))

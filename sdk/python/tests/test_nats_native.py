@@ -12,19 +12,8 @@ from confhub.nats import NATSTransport
 @unittest.skipUnless(importlib.util.find_spec("nats"), "requires confhub-sdk[nats]")
 class NativeRequestTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        with (
-            patch("confhub.nats.ssl.SSLContext") as tls,
-            patch("confhub.nats.ssl.PEM_cert_to_DER_cert", return_value=b"cert"),
-            patch(
-                "confhub.nats.Path.read_bytes",
-                return_value=(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----"),
-            ),
-        ):
-            self.tls = tls.return_value
-            self.options = NATSOptions(
-                "ca.pem", "cert.pem", "key.pem", subject="confhub.client.v2.test"
-            )
-            self.transport = NATSTransport(["tls://broker:4222"], self.options, 1)
+        self.options = NATSOptions("reader", "test-password", subject="confhub.client.v2.test")
+        self.transport = NATSTransport(["nats://broker:4222"], self.options, 1)
         self.key = Key("demo")
         self.value = Snapshot(self.key, 1, "id", 1, 1, "value", "text")
         self.response = json.dumps({"status": "ok", "snapshot": self.value.to_dict()}).encode()
@@ -45,11 +34,35 @@ class NativeRequestTest(unittest.IsolatedAsyncioTestCase):
         self.transport._factory = lambda: self.connection
         self.addAsyncCleanup(self.transport.close)
 
-    async def test_native_request_with_mtls_and_exact_payload(self):
+    async def test_rejects_tls_and_anonymous_info_and_ignores_discovery(self):
+        from nats.aio.client import Client
+        from nats.errors import AuthorizationError, Error
+
+        factory = NATSTransport(["nats://broker:4222"], self.options, 1)._factory
+        connection = factory()
+        with patch.object(Client, "_process_info", new_callable=AsyncMock) as process_info:
+            with self.assertRaisesRegex(Error, "TLS"):
+                await connection._process_info(
+                    {"tls_required": True, "auth_required": True}, initial_connection=True
+                )
+            with self.assertRaises(AuthorizationError):
+                await connection._process_info({}, initial_connection=True)
+            process_info.assert_not_awaited()
+            for initial in (True, False):
+                await connection._process_info(
+                    {"auth_required": True, "connect_urls": ["unconfigured:4222"]},
+                    initial_connection=initial,
+                )
+                process_info.assert_awaited_with(
+                    {"auth_required": True}, initial_connection=initial
+                )
+
+    async def test_native_request_with_password_and_exact_payload(self):
         self.assertEqual(await self.transport.get(self.key, '{"tag":"value"}'), self.value)
         self.connection.connect.assert_awaited_once_with(
-            servers=["tls://broker:4222"],
-            tls=self.tls,
+            servers=["nats://broker:4222"],
+            user="reader",
+            password="test-password",
             allow_reconnect=True,
             connect_timeout=1,
             error_cb=self.transport._broker_error,

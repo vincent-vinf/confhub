@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +21,8 @@ import (
 )
 
 type Options struct {
+	// Addresses lists HTTP endpoints. In NATS mode omit it, or pass the same
+	// broker addresses as ConnectNATS; the connection determines cache identity.
 	Addresses []string
 	Tags      map[string]string
 	Timeout   time.Duration
@@ -29,16 +33,16 @@ type Options struct {
 	Username string
 	Password string
 	// CacheDir enables private, atomic disk snapshots. Empty disables persistence.
+	// NATS writes only live responses and does not use disk snapshots as fallback.
 	CacheDir string
 	// NATS selects NATS instead of HTTP and WebSocket. It only describes the
 	// transport settings (site subject prefix, poll interval); the connection
 	// itself is borrowed through Conn.
 	NATS *NATSOptions
 	// Conn is a caller-owned NATS connection created with ConnectNATS. The client
-	// never dials and never closes it, so one connection serves every client in a
-	// process and survives their shutdown. Requires NATS. Its certificate decides
-	// which configuration groups this process may read; the client does not ask
-	// for anything else.
+	// never dials or closes it, so one connection per broker identity can serve
+	// multiple clients in a process. Requires NATS. The broker's ACL for the
+	// authenticated user decides which configuration groups the client may read.
 	Conn *nats.Conn
 }
 
@@ -112,7 +116,7 @@ func New(options Options) (*Client, error) {
 		}
 		parsed, err := url.Parse(address)
 		if err == nil && (parsed.Scheme == "tls" || parsed.Scheme == "nats") {
-			return nil, fmt.Errorf("confhub: NATS broker addresses require Options.NATS and explicit tls:// URLs")
+			return nil, fmt.Errorf("confhub: NATS broker addresses require Options.NATS and explicit nats:// URLs")
 		}
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return nil, fmt.Errorf("confhub: invalid server address")
@@ -150,15 +154,12 @@ func New(options Options) (*Client, error) {
 			return nil, err
 		}
 		client.nats = transport
-		if len(addresses) == 0 {
-			// A borrowed connection already knows its brokers; the cache
-			// identity only needs their normalized, ordered form.
-			for _, server := range options.Conn.Servers() {
-				if address, err := natsAddress(server); err == nil {
-					addresses = append(addresses, address)
-				}
-			}
+		sort.Strings(addresses)
+		if len(addresses) != 0 && !slices.Equal(slices.Compact(addresses), transport.addresses) {
+			cancel()
+			return nil, fmt.Errorf("confhub: NATS Addresses must match Options.Conn")
 		}
+		addresses = transport.addresses
 	} else {
 		transport := http.DefaultTransport
 		if standard, ok := transport.(*http.Transport); ok {
@@ -227,15 +228,17 @@ func (c *Client) Get(ctx context.Context, key Key) (Snapshot, error) {
 		snapshot, err = c.nats.get(requestCtx, key, c.tags)
 		finish()
 		if err != nil {
-			// A cancelled call is not an availability failure and must not read cache.
 			if ctx.Err() != nil {
 				return Snapshot{}, ctx.Err()
 			}
-			// Only availability failures permit reading cached configuration.
-			if !errors.Is(err, ErrUnavailable) {
-				return Snapshot{}, err
+			if c.ctx.Err() != nil {
+				return Snapshot{}, ErrClosed
 			}
-			return c.cached(key)
+			// No live reply means we cannot confirm this user still has access.
+			if errors.Is(err, context.DeadlineExceeded) {
+				return Snapshot{}, ErrUnavailable
+			}
+			return Snapshot{}, err
 		}
 	} else {
 		var ok bool

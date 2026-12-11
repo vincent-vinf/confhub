@@ -13,11 +13,11 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// Run against a dedicated verified mTLS broker with a negotiated max_payload.
+// Run against a dedicated password-authenticated broker with a negotiated max_payload.
 func TestNATSBrokerIntegration(t *testing.T) {
 	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
 	if address == "" {
-		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{CA,CERT,KEY} for a dedicated mTLS broker")
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{USER,PASSWORD} for a dedicated password-authenticated broker")
 	}
 	options := brokerIntegrationNATSOptions()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -179,8 +179,8 @@ func TestNATSBrokerIntegration(t *testing.T) {
 		t.Fatalf("Get used %d native requests, want 1", count)
 	}
 
-	// An unavailable response may use either cache tier; explicit denials
-	// must not expose the fresh client’s persisted copy or this client’s copy.
+	// Neither an explicit denial nor an unavailable response may expose the
+	// new client's persisted copy or this client's in-memory copy.
 	fromDisk := newClient()
 	for _, tc := range []struct {
 		status string
@@ -190,21 +190,13 @@ func TestNATSBrokerIntegration(t *testing.T) {
 		{"forbidden", ErrForbidden},
 		{"too_large", ErrTooLarge},
 		{"bad_request", ErrBadRequest},
+		{"unavailable", ErrUnavailable},
 	} {
 		setReply(envelope(tc.status, nil))
 		for _, client := range []*Client{c, fromDisk} {
 			if value, err := client.Get(ctx, key); !errors.Is(err, tc.err) || value != (Snapshot{}) {
 				t.Fatalf("%s: got snapshot=%t, error %v; want error without cached data", tc.status, value != (Snapshot{}), err)
 			}
-		}
-	}
-	setReply(envelope("unavailable", nil))
-	for _, tc := range []struct {
-		client *Client
-		source Source
-	}{{c, Memory}, {fromDisk, Disk}} {
-		if value, err := tc.client.Get(ctx, key); err != nil || value.Source != tc.source || value.Content != content {
-			t.Fatalf("unavailable: got source %q, error %v; want cached %q", value.Source, err, tc.source)
 		}
 	}
 	// A cancelled call must surface cancellation, not a cached snapshot.
@@ -302,20 +294,22 @@ func TestNATSBrokerIntegration(t *testing.T) {
 	if err := responder.FlushWithContext(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if value, err := c.Get(ctx, key); !errors.Is(err, ErrNotFound) || !value.Deleted {
-		t.Fatalf("cached tombstone with no responder: deleted=%v, error=%v", value.Deleted, err)
+	for _, client := range []*Client{c, newClient()} {
+		if value, err := client.Get(ctx, key); !errors.Is(err, ErrUnavailable) || value != (Snapshot{}) {
+			t.Fatalf("no responder must not return cached data: snapshot=%t, error=%v", value != (Snapshot{}), err)
+		}
 	}
-	if value, err := newClient().Get(ctx, key); !errors.Is(err, ErrUnavailable) || value != (Snapshot{}) {
-		t.Fatalf("tombstone should evict disk cache: source=%q, error=%v", value.Source, err)
+	if _, err := os.Stat(c.cacheFile(key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tombstone should evict disk cache: %v", err)
 	}
 }
 
-// Reuse the CA and client certificate against another verified mTLS broker,
+// Reuse the username and password against another authenticated broker,
 // but configure max_payload below 256 KiB (e.g. 4 KiB).
 func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_SMALL_PAYLOAD_URL")
 	if address == "" {
-		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_SMALL_PAYLOAD_URL for a dedicated mTLS broker with a small max_payload")
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_SMALL_PAYLOAD_URL for a dedicated password-authenticated broker with a small max_payload")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -375,7 +369,7 @@ func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 
 func brokerIntegrationNATSOptions() NATSOptions {
 	return NATSOptions{
-		CAFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_CA"), CertFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_CERT"), KeyFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_KEY"),
+		User: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_USER"), Password: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_PASSWORD"),
 		Subject: "confhub.client.v2.test." + strings.TrimPrefix(nats.NewInbox(), "_INBOX."), PollInterval: 100 * time.Millisecond,
 	}
 }
@@ -408,12 +402,12 @@ func brokerIntegrationTags(t *testing.T, key Key, requestBytes int) string {
 	return tags[:len(tags)-2] + strings.Repeat("x", requestBytes-len(raw)) + tags[len(tags)-2:]
 }
 
-// One connection per process: every client borrows it, and closing a client
+// One connection per identity: each client borrows it, and closing a client
 // must leave the connection usable for the rest of the process.
 func TestNATSBorrowedConnectionIsSharedAndOutlivesClients(t *testing.T) {
 	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
 	if address == "" {
-		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{CA,CERT,KEY} for a dedicated mTLS broker")
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{USER,PASSWORD} for a dedicated password-authenticated broker")
 	}
 	options := brokerIntegrationNATSOptions()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -497,7 +491,7 @@ func newBorrowedTransport(t *testing.T, conn *nats.Conn, options NATSOptions) *n
 func TestNATSDigestPollingTransfersOnlyRevisions(t *testing.T) {
 	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
 	if address == "" {
-		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{CA,CERT,KEY} for a dedicated mTLS broker")
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{USER,PASSWORD} for a dedicated password-authenticated broker")
 	}
 	options := brokerIntegrationNATSOptions()
 	options.PollInterval = 100 * time.Millisecond

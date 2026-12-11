@@ -36,12 +36,12 @@ func TestNATSBrokerDenialsAreNotAvailabilityErrors(t *testing.T) {
 }
 
 func TestNATSOptionValidation(t *testing.T) {
-	// HTTP mode must reject broker URLs: only NATS mode may see tls:// input.
+	// HTTP mode must reject both old and new NATS broker URL schemes.
 	for _, options := range []Options{
 		{Addresses: []string{"tls://broker"}},
 		{Addresses: []string{"nats://broker"}},
 	} {
-		if client, err := New(options); err == nil || !strings.Contains(err.Error(), "tls://") {
+		if client, err := New(options); err == nil || !strings.Contains(err.Error(), "nats://") {
 			if client != nil {
 				client.Stop()
 			}
@@ -51,8 +51,8 @@ func TestNATSOptionValidation(t *testing.T) {
 
 	// ConnectNATS owns every check that needs to dial, including addresses.
 	ctx := context.Background()
-	for _, addresses := range [][]string{{"https://server"}, {"tls://broker", "https://server"}, {"broker:4222"}, {}} {
-		if conn, err := ConnectNATS(ctx, addresses, time.Second, NATSOptions{}); err == nil {
+	for _, addresses := range [][]string{{"https://server"}, {"nats://broker", "https://server"}, {"broker:4222"}, {}} {
+		if conn, err := ConnectNATS(ctx, addresses, time.Second, NATSOptions{User: "example", Password: "example-secret"}); err == nil {
 			conn.Close()
 			t.Errorf("expected NATS address rejection for %v", addresses)
 		}
@@ -62,7 +62,7 @@ func TestNATSOptionValidation(t *testing.T) {
 		{Account: "user"}, {Username: "user"}, {Password: "password"},
 		{Username: "user", Password: "password"},
 	} {
-		options.Addresses = []string{"tls://broker"}
+		options.Addresses = []string{"nats://broker"}
 		options.NATS = &NATSOptions{}
 		if c, err := New(options); err == nil || !strings.Contains(err.Error(), "credentials") {
 			if c != nil {
@@ -72,22 +72,22 @@ func TestNATSOptionValidation(t *testing.T) {
 		}
 	}
 
-	for _, address := range []string{"broker:4222", "nats://broker:4222", "http://broker:4222", "wss://broker:4222", "tls://user@broker", "tls://broker?", "tls://broker/path", "tls://broker,nats://other", "tls://broker:65536"} {
+	for _, address := range []string{"broker:4222", "tls://broker:4222", "http://broker:4222", "wss://broker:4222", "nats://user@broker", "nats://user:example-secret@broker", "nats://broker?", "nats://broker/path", "nats://broker,nats://other", "nats://broker:65536"} {
 		if _, err := natsAddress(address); err == nil {
 			t.Errorf("accepted address %q", address)
 		}
 	}
-	if address, err := natsAddress("tls://[::1]"); err != nil || address != "tls://[::1]:4222" {
+	if address, err := natsAddress("nats://[::1]"); err != nil || address != "nats://[::1]:4222" {
 		t.Fatalf("IPv6 default port: %q, %v", address, err)
 	}
 	for _, tc := range []struct {
 		options NATSOptions
 		want    string
 	}{
-		{NATSOptions{}, "CAFile"},
-		{NATSOptions{Subject: "confhub.client.v2.edge-01"}, "CAFile"},
-		{NATSOptions{Subject: "confhub.client"}, "CAFile"},
-		{NATSOptions{Subject: "confhub.client.v2." + strings.Repeat("a", 110)}, "CAFile"},
+		{NATSOptions{}, "User and Password"},
+		{NATSOptions{User: "example", Subject: "confhub.client.v2.edge-01"}, "User and Password"},
+		{NATSOptions{Password: "example-secret", Subject: "confhub.client"}, "User and Password"},
+		{NATSOptions{Subject: "confhub.client.v2." + strings.Repeat("a", 110)}, "User and Password"},
 		{NATSOptions{Subject: "custom.>"}, "subject"},
 		{NATSOptions{Subject: "custom..get"}, "subject"},
 		{NATSOptions{Subject: "custom. get"}, "subject"},
@@ -100,18 +100,54 @@ func TestNATSOptionValidation(t *testing.T) {
 		{NATSOptions{Subject: "confhub.client.a\n"}, "subject"},
 		{NATSOptions{PollInterval: 99 * time.Millisecond}, "poll interval"},
 	} {
-		conn, err := ConnectNATS(ctx, []string{"tls://broker"}, time.Second, tc.options)
+		conn, err := ConnectNATS(ctx, []string{"nats://broker"}, time.Second, tc.options)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			if conn != nil {
 				conn.Close()
 			}
-			t.Errorf("options %+v: expected error mentioning %q, got %v", tc.options, tc.want, err)
+			t.Errorf("expected error mentioning %q, got %v", tc.want, err)
+		}
+		if err != nil && strings.Contains(err.Error(), "example-secret") {
+			t.Error("validation exposed the password")
+		}
+	}
+}
+
+func TestNATSPasswordHandshakeRejectsOtherModes(t *testing.T) {
+	for _, line := range []string{
+		"INFO {}\r\n",
+		"INFO {\"auth_required\":true,\"tls_required\":true}\r\n",
+		"INFO {\"auth_required\":true,\"tls_available\":true}\r\n",
+	} {
+		client, server := net.Pipe()
+		go func() {
+			defer server.Close()
+			_, _ = io.WriteString(server, line)
+		}()
+		guard := &passwordNATSConn{Conn: client}
+		if _, err := guard.Read(make([]byte, 64)); !errors.Is(err, errNATSListener) {
+			t.Errorf("handshake allowed an anonymous or TLS listener: %v", err)
+		}
+		_ = guard.Close()
+	}
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	_ = client.SetWriteDeadline(time.Now().Add(time.Second))
+	guard := &passwordNATSConn{Conn: client, user: "reader", password: "password-fixture"}
+	for _, line := range []string{
+		"CONNECT {\"user\":\"different\",\"pass\":\"password-fixture\"}\r\n",
+		"CONNECT {\"user\":\"reader\",\"pass\":\"different\"}\r\n",
+		"CONNECT {\"auth_token\":\"different\"}\r\n",
+	} {
+		if _, err := guard.Write([]byte(line)); !errors.Is(err, ErrUnauthorized) {
+			t.Errorf("handshake allowed an alternate identity: %v", err)
 		}
 	}
 }
 
 func TestNATSTransportRequiresBorrowedConnection(t *testing.T) {
-	if c, err := New(Options{Addresses: []string{"tls://broker"}, NATS: &NATSOptions{CAFile: "ca", CertFile: "cert", KeyFile: "key"}}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
+	if c, err := New(Options{Addresses: []string{"nats://broker"}, NATS: &NATSOptions{User: "example", Password: "example-secret"}}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
 		if c != nil {
 			c.Stop()
 		}
@@ -126,10 +162,20 @@ func TestNATSTransportRequiresBorrowedConnection(t *testing.T) {
 	if _, err := newNATSTransport(nil, NATSOptions{}); err == nil || !strings.Contains(err.Error(), "Options.Conn") {
 		t.Fatalf("nil connection must be rejected, got %v", err)
 	}
-	// Replies use the configured confhub.reply prefix, so a borrowed
-	// connection's own inbox no longer matters.
-	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{Subject: "confhub.client.v2.edge-01"}); err != nil {
-		t.Fatalf("valid subject must not depend on the connection inbox: %v", err)
+	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{Subject: "confhub.client.v2.edge-01"}); err == nil || !strings.Contains(err.Error(), "ConnectNATS") {
+		t.Fatalf("a raw NATS connection must not set our cache identity: %v", err)
+	}
+	conn := startFakeNATS(t, func(fakeNATSRequest) []byte { return nil })
+	for _, options := range []Options{
+		{NATS: &NATSOptions{User: "different", Password: "example-secret"}, Conn: conn},
+		{Addresses: []string{"nats://different:4222"}, NATS: &NATSOptions{}, Conn: conn},
+	} {
+		if c, err := New(options); err == nil || !strings.Contains(err.Error(), "must match Options.Conn") {
+			if c != nil {
+				c.Stop()
+			}
+			t.Fatalf("borrowed connection accepted conflicting identity: %v", err)
+		}
 	}
 	if _, err := newNATSTransport(&nats.Conn{}, NATSOptions{Subject: "custom.get"}); err == nil || !strings.Contains(err.Error(), "confhub.client") {
 		t.Fatalf("subject outside confhub.client must be rejected, got %v", err)
@@ -141,8 +187,8 @@ func TestNATSTransportRequiresBorrowedConnection(t *testing.T) {
 
 func TestNATSCacheIsolation(t *testing.T) {
 	dir := t.TempDir()
-	address := "tls://broker:4222"
-	baseline := natsTransport{subject: defaultNATSSubject + ".edge-01", replyPrefix: replyPrefixFor(defaultNATSSubject + ".edge-01"), certFingerprint: digest([]byte("cert A"))}
+	address := "nats://broker:4222"
+	baseline := natsTransport{subject: defaultNATSSubject + ".edge-01", replyPrefix: replyPrefixFor(defaultNATSSubject + ".edge-01"), username: "edge-01"}
 	cachePath := func(transport *natsTransport) string {
 		t.Helper()
 		c := &Client{addresses: []string{address}, tags: "{}", nats: transport}
@@ -157,7 +203,7 @@ func TestNATSCacheIsolation(t *testing.T) {
 	}
 	for _, change := range []func(*natsTransport){
 		func(n *natsTransport) { n.subject = defaultNATSSubject + ".edge-02" },
-		func(n *natsTransport) { n.certFingerprint = digest([]byte("cert B")) },
+		func(n *natsTransport) { n.username = "edge-02" },
 	} {
 		changed := baseline
 		change(&changed)
@@ -165,6 +211,11 @@ func TestNATSCacheIsolation(t *testing.T) {
 			t.Errorf("changed identity shares original cache: %+v", changed)
 		}
 	}
+	address = "nats://other:4222"
+	if cachePath(&baseline) == original {
+		t.Error("different broker deployment shares original cache")
+	}
+	address = "nats://broker:4222"
 	copied := baseline
 	if cachePath(&copied) != original {
 		t.Error("identical authorization context did not reuse cache")
@@ -448,31 +499,32 @@ type fakeNATSRequest struct {
 	payload []byte
 }
 
-type fakeNATSDialer struct{ conn net.Conn }
-
-func (d fakeNATSDialer) Dial(_, _ string) (net.Conn, error) { return d.conn, nil }
-
-const fakeNATSInfo = "INFO {\"server_id\":\"fake\",\"server_name\":\"fake\",\"version\":\"2.10.0\",\"proto\":1,\"go\":\"go1.23\",\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":false,\"max_payload\":1048576}\r\n"
+const fakeNATSInfo = "INFO {\"server_id\":\"fake\",\"server_name\":\"fake\",\"version\":\"2.10.0\",\"proto\":1,\"auth_required\":true,\"host\":\"127.0.0.1\",\"port\":4222,\"headers\":false,\"max_payload\":1048576}\r\n"
 
 // startFakeNATS runs just enough of the NATS wire protocol to capture the
 // subject and body of one or more requests and answer on their reply subject.
 func startFakeNATS(t *testing.T, respond func(fakeNATSRequest) []byte) *nats.Conn {
 	t.Helper()
-	client, server := net.Pipe()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		server, err := listener.Accept()
+		if err != nil {
+			return
+		}
 		serveFakeNATS(server, respond)
 	}()
-	conn, err := nats.Connect("nats://fake:4222", nats.SetCustomDialer(fakeNATSDialer{client}),
-		nats.SkipHostLookup(), nats.Timeout(5*time.Second), nats.NoReconnect())
+	conn, err := ConnectNATS(context.Background(), []string{"nats://" + listener.Addr().String()}, time.Second, NATSOptions{User: "example", Password: "example-secret"})
 	if err != nil {
-		client.Close()
 		t.Fatalf("connect fake NATS: %v", err)
 	}
 	t.Cleanup(func() {
 		conn.Close()
-		client.Close()
 		select {
 		case <-done:
 		case <-time.After(time.Second):

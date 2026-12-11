@@ -1,19 +1,14 @@
-"""Optional, mutually authenticated NATS business configuration transport."""
+"""Optional, password-authenticated NATS business configuration transport."""
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
-import os
 import re
 import secrets
-import ssl
-import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass
-from pathlib import Path
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from .types import (
@@ -38,17 +33,13 @@ _REPLY_ERRORS = {
     "bad_request": (BadRequest, "invalid NATS configuration request"),
     "unavailable": (Unavailable, "NATS configuration unavailable"),
 }
-_CERT_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.S)
-
-
 _KEY_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 @dataclass(frozen=True)
 class NATSOptions:
-    ca_file: str | os.PathLike[str]
-    cert_file: str | os.PathLike[str]
-    key_file: str | os.PathLike[str]
+    user: str
+    password: str = field(repr=False)
     # The request prefix carries the site, for example "confhub.client.v2.edge-01".
     # A read appends ".read.<namespace>.<group>", so the broker ACL decides which
     # configuration groups this identity may ask for.
@@ -66,6 +57,10 @@ class NATSOptions:
         return f"{self.reply_prefix}.read.{key.namespace}.{key.group}.{nonce}"
 
     def __post_init__(self) -> None:
+        for name in ("user", "password"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"NATS {name} is required")
         if (
             len(self.subject) > 128
             or self.subject.startswith("_INBOX.")
@@ -80,18 +75,23 @@ class NATSOptions:
 
 def validate_addresses(addresses: Sequence[str]) -> None:
     for address in addresses:
-        parsed = urlsplit(address)
+        message = "NATS addresses must be explicit nats:// URLs without user information"
+        try:
+            parsed = urlsplit(address)
+            port = parsed.port
+        except ValueError:
+            raise ValueError(message) from None
         if (
-            not address.startswith("tls://")
+            not address.startswith("nats://")
             or not parsed.hostname
-            or parsed.port == 0
+            or port == 0
             or parsed.netloc.endswith(":")
             or parsed.username is not None
             or parsed.path not in ("", "/")
             or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in address)
             or any(c in address for c in ",?#\\")
         ):
-            raise ValueError("NATS addresses must be explicit tls:// URLs without user information")
+            raise ValueError(message)
 
 
 class NATSTransport:
@@ -112,25 +112,21 @@ class NATSTransport:
         except ImportError as exc:
             raise ImportError("NATS transport requires confhub-sdk[nats]") from exc
 
-        # Unlike create_default_context(), this starts without system trust roots.
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_verify_locations(cafile=os.fspath(options.ca_file))
-        # Load and fingerprint the same certificate bytes, even if the original
-        # path is atomically replaced during certificate rotation.
-        chain = _CERT_PEM.findall(Path(options.cert_file).read_bytes())
-        if not chain:
-            raise ValueError("NATS client certificate must be PEM")
-        self.cert_fingerprint = hashlib.sha256(
-            ssl.PEM_cert_to_DER_cert(chain[0].decode("ascii"))
-        ).hexdigest()
-        with tempfile.TemporaryDirectory(prefix="confhub-nats-") as directory:
-            cert_file = Path(directory) / "cert.pem"
-            cert_file.write_bytes(b"\n".join(chain) + b"\n")
-            # Copy only the public certificate chain and suppress password prompts.
-            context.load_cert_chain(os.fspath(cert_file), os.fspath(options.key_file), password=b"")
-        self._tls = context
-        self._factory = Client
+        class PasswordClient(Client):
+            async def _process_info(
+                self, info: dict[str, Any], initial_connection: bool = False
+            ) -> None:
+                # nats-py otherwise auto-upgrades to TLS and trusts discovery
+                # from plaintext INFO. Keep failover on the configured addresses.
+                if initial_connection:
+                    if info.get("tls_required"):
+                        raise Error("NATS TLS is not supported")
+                    if info.get("auth_required") is not True:
+                        raise AuthorizationError()
+                filtered = {key: value for key, value in info.items() if key != "connect_urls"}
+                await super()._process_info(filtered, initial_connection=initial_connection)
+
+        self._factory = PasswordClient
         self._transport_error = Error
         self._authorization_errors = (AuthorizationError, AuthenticationExpiredError)
         self._broker_denial: type[Unauthorized] | type[Forbidden] | None = None
@@ -167,7 +163,8 @@ class NATSTransport:
         if denial is not None:
             self._broker_denial = denial
         else:
-            logging.getLogger("nats.aio.client").error("nats: encountered error", exc_info=error)
+            # Broker errors may contain arbitrary peer-provided text.
+            logging.getLogger("nats.aio.client").error("NATS connection or protocol error")
 
     def _raise_broker_denial(self, error: Exception) -> None:
         denial = self._classify_broker_denial(error) or self._broker_denial
@@ -176,7 +173,7 @@ class NATSTransport:
             if isinstance(self._connection.last_error, self._authorization_errors):
                 denial = Unauthorized
         if denial is not None:
-            raise denial("NATS broker denied authentication or access") from error
+            raise denial("NATS broker denied authentication or access") from None
 
     async def _connect(self) -> "NATSClient":
         async with self._connect_lock:
@@ -189,11 +186,10 @@ class NATSTransport:
 
             connection = self._factory()
             try:
-                # nats-py >=2.17 retains mandatory TLS across reconnects and
-                # ignores discovery addresses from the pre-TLS INFO greeting.
                 await connection.connect(
                     servers=list(self._addresses),
-                    tls=self._tls,
+                    user=self.options.user,
+                    password=self.options.password,
                     allow_reconnect=True,
                     connect_timeout=math.ceil(self._timeout),
                     error_cb=self._broker_error,
@@ -221,8 +217,7 @@ class NATSTransport:
         if remaining <= 0:
             raise asyncio.TimeoutError
         # Subscribe to a reply inside the same group instead of the connection's
-        # shared _INBOX: a certificate that may read a group may also read its
-        # replies, and no other certificate can subscribe to them.
+        # shared _INBOX: ACLs allow each user to receive only authorized replies.
         reply_subject = self.options.reply_subject(key, secrets.token_hex(12))
         subscription = await connection.subscribe(reply_subject)
         try:
@@ -271,7 +266,7 @@ class NATSTransport:
             self._raise_broker_denial(exc)
             if isinstance(exc, Unavailable):
                 raise
-            raise Unavailable("NATS configuration request failed") from exc
+            raise Unavailable("NATS configuration request failed") from None
         finally:
             self._active.discard(task)
 

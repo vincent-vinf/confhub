@@ -21,18 +21,17 @@ func (c *Client) initCache(directory string) error {
 	addresses := append([]string(nil), c.addresses...)
 	sort.Strings(addresses)
 	identity := struct {
-		Addresses       []string
-		Tags            string
-		Transport       string `json:",omitempty"`
-		Subject         string `json:",omitempty"`
-		CertFingerprint string `json:",omitempty"`
-		// HTTP cache entries stay separated by the account they were read for.
+		Addresses []string
+		Tags      string
+		Transport string `json:",omitempty"`
+		Subject   string `json:",omitempty"`
+		// Entries stay separated by the account or broker user they were read for.
 		Username string `json:",omitempty"`
 	}{Addresses: addresses, Tags: c.tags}
 	if c.nats != nil {
-		identity.Transport = "nats"
+		identity.Transport = "nats-v2-password"
 		identity.Subject = c.nats.subject
-		identity.CertFingerprint = c.nats.certFingerprint
+		identity.Username = c.nats.username
 	} else if c.credentials != nil {
 		identity.Username = c.credentials.username
 	}
