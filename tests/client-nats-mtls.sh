@@ -21,10 +21,11 @@ issue() {
     -CAcreateserial -extfile "$work/$name.ext" -out "$work/$name.crt" 2>>"$work/openssl.log"
 }
 issue server serverAuth IP:127.0.0.1,DNS:localhost
+# Two identities with different group grants: the main site certificate answers
+# reads and may read its own groups, the agent certificate may read only the
+# agent group and only receive replies inside that group.
 issue confhub clientAuth email:confhub@config.example
-issue example_app clientAuth email:example-app@config.example
-issue another_app clientAuth email:another-app@config.example
-issue unmapped clientAuth email:unmapped@config.example
+issue edge-01-agent clientAuth email:edge-01-agent@config.example
 mkdir "$work/broker"
 cp "$work"/{ca.crt,server.crt,server.key} "$work/broker/"
 chmod 0444 "$work/broker"/{ca.crt,server.crt}

@@ -18,7 +18,7 @@ make frontend-install frontend-build build
 
 当前数据库 schema 为 2。空数据库首次启动自动初始化；已有 schema 1 数据库请先备份，再执行下方的 `confhub migrate`，无需重建。早于完整初始迁移的试用版数据库不支持升级，不要通过 Force 或修改迁移标记复用旧表。
 
-管理员通过“用户管理”创建账号并授予只读或读写权限，支持整个命名空间或指定分组。在线客户端查看单独授权。账号权限覆盖控制台、管理 API 和客户端配置读取。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket；业务 NATS 始终通过严格 mTLS/ACL 确定配置互信组，再映射到本地用户 UUID 检查 namespace/group 读取权限。[HTTPS 与客户端传输部署指南](docs/client-transport-security.md) · [多用户与权限](docs/users-permissions.md)。系统管理员可在“操作审计”查看管理操作并按用户、IP、操作、结果及时间筛选，见 [审计说明](docs/audit.md)。
+管理员通过“用户管理”创建账号并授予只读或读写权限，支持整个命名空间或指定分组。在线客户端查看单独授权。账号权限覆盖控制台、管理 API 和 HTTP/WebSocket 客户端配置读取。`CONFHUB_CLIENT_AUTH` 只控制 HTTP/WebSocket；业务 NATS 的读取权限完全由 Broker 的 mTLS 证书映射和按 `namespace.group` 授权的 subject ACL 决定，ConfHub 不再把应用映射为用户，也不在 NATS 路径上检查授权。[HTTPS 与客户端传输部署指南](docs/client-transport-security.md) · [多用户与权限](docs/users-permissions.md)。系统管理员可在“操作审计”查看管理操作并按用户、IP、操作、结果及时间筛选，见 [审计说明](docs/audit.md)。
 
 也可以使用同一二进制单独执行数据库初始化：
 
