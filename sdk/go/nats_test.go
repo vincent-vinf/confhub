@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -552,6 +553,67 @@ func serveFakeNATS(conn net.Conn, respond func(fakeNATSRequest) []byte) {
 			if _, err := io.WriteString(conn, "\r\n"); err != nil {
 				return
 			}
+		}
+	}
+}
+
+// A watched key must be refreshed through a digest request. The client context
+// has no deadline, and nats.go refuses to flush such a context, so a poll has to
+// bound itself; without that, a watcher would only ever see its baseline.
+func TestWatchRefreshesThroughDigest(t *testing.T) {
+	key := Key{Namespace: "public", Group: "DEFAULT_GROUP", Name: "config"}
+	var mu sync.Mutex
+	gets := 0
+	conn := startFakeNATS(t, func(request fakeNATSRequest) []byte {
+		var body struct {
+			Op string `json:"op"`
+		}
+		_ = json.Unmarshal(request.payload, &body)
+		if body.Op == "digest" {
+			raw, _ := json.Marshal(struct {
+				Status  string        `json:"status"`
+				Entries []digestEntry `json:"entries"`
+			}{"ok", []digestEntry{{Sequence: 2, Revision: 2, ID: "id-2"}}})
+			return raw
+		}
+		mu.Lock()
+		gets++
+		revision := gets
+		mu.Unlock()
+		content := "first"
+		if revision > 1 {
+			content = "second"
+		}
+		raw, _ := json.Marshal(struct {
+			Status   string   `json:"status"`
+			Snapshot Snapshot `json:"snapshot"`
+		}{"ok", Snapshot{Key: key, ID: "id", Sequence: int64(revision), Revision: int64(revision), Version: 1, Content: content, Format: "text"}})
+		return raw
+	})
+	client, err := New(Options{
+		NATS: &NATSOptions{Subject: "confhub.client.v2.test", PollInterval: 100 * time.Millisecond},
+		Conn: conn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	changes := make(chan string, 4)
+	if err := client.Subscribe(ctx, key, func(_ context.Context, value Snapshot) {
+		changes <- value.Content
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case content := <-changes:
+			if content == "second" {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("watcher never refreshed through a digest poll")
 		}
 	}
 }

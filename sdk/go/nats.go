@@ -475,7 +475,12 @@ func (c *Client) refreshSubscriptions() {
 				for _, key := range chunk {
 					names = append(names, key.Name)
 				}
-				entries, err := c.nats.digest(c.ctx, id[0], id[1], names, c.tags)
+				// nats.go refuses to flush a context without a deadline, and the
+				// client context lives as long as the process. Bound the poll so a
+				// silent broker fails this round instead of stalling the watcher.
+				pollCtx, cancel := context.WithTimeout(c.ctx, c.timeout)
+				entries, err := c.nats.digest(pollCtx, id[0], id[1], names, c.tags)
+				cancel()
 				switch {
 				case errors.Is(err, errDigestUnsupported), errors.Is(err, ErrBadRequest):
 					// The server predates the digest operation. Both operations travel on
