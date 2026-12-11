@@ -5,7 +5,7 @@
 ## 同步云端用户
 
 1. 在 Cloud 和每个 Edge 备份数据库，使用新版本 `confhub migrate` 将 `schema 1` 升到 `schema 2`。云端和边缘都更新后，一起启用 `CONFHUB_REPLICATION_USERS=true`（默认关闭，保留未加密的既有部署）。
-2. 用户复制只支持 verified WebSocket TLS：Cloud 启用 HTTPS，Edge 使用 `wss://` 并信任 Cloud 证书，不能经代理转为明文。密码模式的 NATS 不允许同步用户。
+2. 用户复制默认要求 verified WebSocket TLS：Cloud 启用 HTTPS，Edge 使用 `wss://` 并信任 Cloud 证书，不能经代理转为明文。确需在受控隔离网络使用密码模式的 NATS 时，Cloud 和 Edge 必须分别显式设置 `CONFHUB_REPLICATION_ALLOW_PLAINTEXT_NATS_USERS=true` 才能启用用户复制；这不会加密用户快照或放宽 WebSocket 的 TLS 要求。
 3. 首个完整快照以 Cloud 用户为准，**替换 Edge 原有用户及授权（包括本地 admin）**。之后创建、修改权限、启用/禁用、改密和删除均在 Cloud 操作，由相同的复制游标驱动；用户表和对应游标一并提交。仅传输密码的 bcrypt 摘要，不同步 JWT 密钥、令牌、审计或 NATS 凭据/subject ACL。开启同步后，原有 Edge 会话需要重新登录。
 
 首次同步前 Edge 不接受旧本地账号；首次完成后，断云时仍使用最后同步的用户和配置。Cloud 的撤销在 Edge 应用新快照及本地鉴权缓存到期后生效；仅有 LEAF 链路连接并不代表撤销已传播。可检查 Edge `/api/edge/status` 的镜像游标与连接状态；没有初始用户快照时 `mirror.needs_users` 为 `true`。要求撤销即时生效的部署，不能让落后或离线的 Edge 继续对外提供读取。用户快照目前受 16 MiB 单记录上限约束；超限会导致携带用户快照的复制批次失败。大规模账号与授权数据不宜在未验证容量前启用。

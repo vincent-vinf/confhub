@@ -67,6 +67,7 @@ func TestNATSReplicationPasswordSettings(t *testing.T) {
 func TestUserReplicationSettings(t *testing.T) {
 	for _, tc := range []struct {
 		name, role, transport, url, users, auth string
+		allowPlaintext                          string
 		args                                    []string
 		wantUsers                               bool
 		wantAuth, wantError                     string
@@ -81,19 +82,26 @@ func TestUserReplicationSettings(t *testing.T) {
 		{name: "cloud HTTPS listener", role: "cloud", users: "true", args: []string{"--https"}, wantUsers: true, wantAuth: "required"},
 		{name: "explicit client auth environment", role: "edge", users: "true", url: "wss://cloud/watch", auth: "optional", wantUsers: true, wantAuth: "optional"},
 		{name: "explicit client auth flag", role: "edge", users: "true", url: "wss://cloud/watch", args: []string{"--client-auth=off"}, wantUsers: true, wantAuth: "off"},
-		{name: "cloud password NATS rejected for users", role: "cloud", users: "true", transport: "nats", url: "nats://broker", wantError: "requires verified WebSocket TLS"},
-		{name: "edge password NATS rejected for users", role: "edge", users: "true", transport: "nats", url: "nats://broker", wantError: "requires verified WebSocket TLS"},
+		{name: "cloud password NATS rejected for users", role: "cloud", users: "true", transport: "nats", url: "nats://broker", wantError: "replication-users"},
+		{name: "edge password NATS rejected for users", role: "edge", users: "true", transport: "nats", url: "nats://broker", wantError: "replication-users"},
+		{name: "cloud password NATS explicit opt-in", role: "cloud", users: "true", transport: "nats", url: "nats://broker", allowPlaintext: "true", wantUsers: true, wantAuth: "required"},
+		{name: "edge password NATS explicit opt-in", role: "edge", users: "true", transport: "nats", url: "nats://broker", allowPlaintext: "true", wantUsers: true, wantAuth: "required"},
+		{name: "opt-in does not relax WebSocket TLS", role: "edge", users: "true", url: "ws://cloud/watch", allowPlaintext: "true", wantError: "wss://"},
+		{name: "malformed NATS user replication opt-in", role: "cloud", users: "true", transport: "nats", url: "nats://broker", allowPlaintext: "yes-please", wantError: "replication-allow-plaintext-nats-users must be boolean"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := map[string]string{
-				"CONFHUB_DSN":                   "postgres://test/local",
-				"CONFHUB_JWT_SECRET":            "test-jwt-secret-at-least-32-bytes-long",
-				"CONFHUB_REPLICATION_TOKEN":     "test-replication-token-at-least-32-bytes",
-				"CONFHUB_ROLE":                  tc.role,
-				"CONFHUB_REPLICATION_TRANSPORT": tc.transport,
-				"CONFHUB_REPLICATION_URL":       tc.url,
-				"CONFHUB_REPLICATION_USERS":     tc.users,
-				"CONFHUB_CLIENT_AUTH":           tc.auth,
+				"CONFHUB_DSN":                                    "postgres://test/local",
+				"CONFHUB_JWT_SECRET":                             "test-jwt-secret-at-least-32-bytes-long",
+				"CONFHUB_REPLICATION_TOKEN":                      "test-replication-token-at-least-32-bytes",
+				"CONFHUB_ROLE":                                   tc.role,
+				"CONFHUB_REPLICATION_TRANSPORT":                  tc.transport,
+				"CONFHUB_REPLICATION_URL":                        tc.url,
+				"CONFHUB_REPLICATION_USERS":                      tc.users,
+				"CONFHUB_REPLICATION_ALLOW_PLAINTEXT_NATS_USERS": tc.allowPlaintext,
+				"CONFHUB_REPLICATION_NATS_USER":                  "fixture",
+				"CONFHUB_REPLICATION_NATS_PASSWORD":              "fixture-password",
+				"CONFHUB_CLIENT_AUTH":                            tc.auth,
 			}
 			s, err := settings.Parse(tc.args, func(key string) string { return env[key] })
 			if tc.wantError != "" {

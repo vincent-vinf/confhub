@@ -59,7 +59,8 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	f.StringVar(&s.ReplicationToken, "replication-token", env("REPLICATION_TOKEN", ""), "dedicated cloud-edge token (at least 32 bytes)")
 	f.StringVar(&s.ReplicationSubject, "replication-subject", env("REPLICATION_SUBJECT", "confhub.replication"), "NATS replication subject prefix")
 	replicationUsers, replicationUsersErr := strconv.ParseBool(env("REPLICATION_USERS", "false"))
-	f.BoolVar(&s.ReplicationUsers, "replication-users", replicationUsers, "replicate cloud users to edge over verified TLS")
+	f.BoolVar(&s.ReplicationUsers, "replication-users", replicationUsers, "replicate cloud users to edge")
+	allowPlaintextNATSUsers := f.String("replication-allow-plaintext-nats-users", env("REPLICATION_ALLOW_PLAINTEXT_NATS_USERS", "false"), "allow user replication over plaintext NATS on a trusted isolated network")
 	f.StringVar(&s.ClientNATSOptions.URL, "client-nats-url", env("CLIENT_NATS_URL", ""), "business NATS broker nats:// URLs without credentials")
 	f.StringVar(&s.ClientNATSOptions.Subject, "client-nats-subject", env("CLIENT_NATS_SUBJECT", clientnats.DefaultSubject), "business NATS request subject prefix, for example confhub.client.v2.edge-01")
 
@@ -105,6 +106,10 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 	})
 	if replicationUsersErr != nil {
 		return s, fmt.Errorf("replication-users must be boolean")
+	}
+	allowPlaintext, allowPlaintextErr := strconv.ParseBool(*allowPlaintextNATSUsers)
+	if allowPlaintextErr != nil {
+		return s, fmt.Errorf("replication-allow-plaintext-nats-users must be boolean")
 	}
 	// Preserve legacy edge client access unless replicated users are enabled.
 	if s.Role == "edge" && !s.ReplicationUsers && !clientAuthConfigured {
@@ -198,8 +203,8 @@ func Parse(args []string, getenv func(string) string) (Settings, error) {
 			if !transport.ValidSubject(s.ReplicationSubject) {
 				return s, fmt.Errorf("invalid NATS replication subject")
 			}
-			if s.ReplicationUsers {
-				return s, fmt.Errorf("replication-users requires verified WebSocket TLS in password-only NATS mode")
+			if s.ReplicationUsers && !allowPlaintext {
+				return s, fmt.Errorf("replication-users over plaintext NATS requires replication-allow-plaintext-nats-users")
 			}
 			if err := transport.ValidateNATSAddress(s.ReplicationURL); err != nil {
 				return s, fmt.Errorf("CONFHUB_REPLICATION_URL: %w", err)
