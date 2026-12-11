@@ -289,7 +289,7 @@ func TestRealMTLSBroker(t *testing.T) {
 	if !svc.Ready() {
 		t.Fatal("responder did not become ready")
 	}
-	connect := func(role string) (*nats.Conn, error) {
+	connect := func(role string, extra ...nats.Option) (*nats.Conn, error) {
 		pair, err := tlsPair(dir, role)
 		if err != nil {
 			return nil, err
@@ -298,7 +298,8 @@ func TestRealMTLSBroker(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return nats.Connect(address, nats.NoReconnect(), nats.Secure(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pair}}))
+		options := append([]nats.Option{nats.NoReconnect(), nats.Secure(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, Certificates: []tls.Certificate{pair}})}, extra...)
+		return nats.Connect(address, options...)
 	}
 	read := func(conn *nats.Conn, namespace, group, name, reply string) (string, error) {
 		sub, err := conn.SubscribeSync(reply)
@@ -342,7 +343,15 @@ func TestRealMTLSBroker(t *testing.T) {
 		t.Fatal("responder answered a reply in another group")
 	}
 
-	agent, err := connect("edge-01-agent")
+	// nats.go accepts a denied subscription locally and reports the broker's
+	// rejection asynchronously, so the denial has to be observed, not returned.
+	violations := make(chan error, 4)
+	agent, err := connect("edge-01-agent", nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+		select {
+		case violations <- err:
+		default:
+		}
+	}))
 	if err != nil {
 		t.Skipf("agent identity fixture missing: %v", err)
 	}
@@ -353,8 +362,19 @@ func TestRealMTLSBroker(t *testing.T) {
 	if _, err := read(agent, "fleet", group, "edge.yaml", "confhub.reply.v2.edge-01.read.fleet."+group+".REQ3"); err == nil {
 		t.Fatal("agent identity read a configuration group it was not granted")
 	}
-	if _, err := agent.SubscribeSync("confhub.reply.v2.edge-01.read.fleet." + group + ".SNOOP"); err == nil {
-		t.Fatal("agent identity could subscribe to the site reply space")
+	if _, err := agent.SubscribeSync("confhub.reply.v2.edge-01.read.fleet." + group + ".SNOOP"); err != nil {
+		t.Fatalf("unexpected local subscription error: %v", err)
+	}
+	if err := agent.FlushWithContext(ctx); err != nil && !errors.Is(err, nats.ErrPermissionViolation) {
+		t.Fatalf("flush after a denied subscription: %v", err)
+	}
+	select {
+	case err := <-violations:
+		if !strings.Contains(strings.ToLower(err.Error()), "subscription") {
+			t.Fatalf("unexpected broker error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("broker accepted an agent subscription to the site reply space")
 	}
 }
 func tlsPair(dir, role string) (tls.Certificate, error) {
