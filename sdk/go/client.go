@@ -116,7 +116,7 @@ func New(options Options) (*Client, error) {
 		}
 		parsed, err := url.Parse(address)
 		if err == nil && (parsed.Scheme == "tls" || parsed.Scheme == "nats") {
-			return nil, fmt.Errorf("confhub: NATS broker addresses require Options.NATS and explicit nats:// URLs")
+			return nil, fmt.Errorf("confhub: NATS broker addresses require Options.NATS")
 		}
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
 			return nil, fmt.Errorf("confhub: invalid server address")

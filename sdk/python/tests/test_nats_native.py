@@ -34,9 +34,9 @@ class NativeRequestTest(unittest.IsolatedAsyncioTestCase):
         self.transport._factory = lambda: self.connection
         self.addAsyncCleanup(self.transport.close)
 
-    async def test_rejects_tls_and_anonymous_info_and_ignores_discovery(self):
+    async def test_rejects_implicit_tls_and_ignores_discovery(self):
         from nats.aio.client import Client
-        from nats.errors import AuthorizationError, Error
+        from nats.errors import Error
 
         factory = NATSTransport(["nats://broker:4222"], self.options, 1)._factory
         connection = factory()
@@ -45,17 +45,51 @@ class NativeRequestTest(unittest.IsolatedAsyncioTestCase):
                 await connection._process_info(
                     {"tls_required": True, "auth_required": True}, initial_connection=True
                 )
-            with self.assertRaises(AuthorizationError):
-                await connection._process_info({}, initial_connection=True)
             process_info.assert_not_awaited()
-            for initial in (True, False):
-                await connection._process_info(
-                    {"auth_required": True, "connect_urls": ["unconfigured:4222"]},
-                    initial_connection=initial,
-                )
-                process_info.assert_awaited_with(
-                    {"auth_required": True}, initial_connection=initial
-                )
+            for address, info in (
+                ("nats://broker:4222", {}),
+                ("tls://broker:4222", {"tls_required": True}),
+            ):
+                connection = NATSTransport([address], self.options, 1)._factory()
+                for initial in (True, False):
+                    await connection._process_info(
+                        {**info, "connect_urls": ["unconfigured:4222"]},
+                        initial_connection=initial,
+                    )
+                    process_info.assert_awaited_with(info, initial_connection=initial)
+
+    async def test_credentials_are_sent_even_when_info_does_not_require_authentication(self):
+        connects = asyncio.Queue()
+
+        async def peer(reader, writer):
+            try:
+                writer.write(b'INFO {"auth_required":false}\r\n')
+                await writer.drain()
+                command, payload = (await reader.readline()).split(b" ", 1)
+                connects.put_nowait((command, json.loads(payload)))
+                if await reader.readline() == b"PING\r\n":
+                    writer.write(b"PONG\r\n")
+                    await writer.drain()
+                    await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(peer, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            for options in (NATSOptions(), self.options):
+                transport = NATSTransport([f"nats://127.0.0.1:{port}"], options, 1)
+                try:
+                    await asyncio.wait_for(transport._connect(), 1)
+                    command, payload = connects.get_nowait()
+                    self.assertEqual(command, b"CONNECT")
+                    self.assertEqual(payload.get("user"), options.user)
+                    self.assertEqual(payload.get("pass"), options.password)
+                    if options.user is None:
+                        self.assertNotIn("user", payload)
+                        self.assertNotIn("pass", payload)
+                finally:
+                    await transport.close()
 
     async def test_native_request_with_password_and_exact_payload(self):
         self.assertEqual(await self.transport.get(self.key, '{"tag":"value"}'), self.value)
@@ -63,6 +97,7 @@ class NativeRequestTest(unittest.IsolatedAsyncioTestCase):
             servers=["nats://broker:4222"],
             user="reader",
             password="test-password",
+            tls=None,
             allow_reconnect=True,
             connect_timeout=1,
             error_cb=self.transport._broker_error,

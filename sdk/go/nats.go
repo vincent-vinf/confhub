@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,11 +14,13 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -38,12 +42,15 @@ var (
 	natsSubjectPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$`)
 )
 
-// NATSOptions configures password authentication and polling for NATS.
-// ConnectNATS requires User and Password. New borrows a connection and does not
-// need credentials; if supplied there, both must match the connection.
+// NATSOptions configures optional authentication, TLS, and polling for NATS.
+// New borrows a connection established by ConnectNATS; dial settings belong to ConnectNATS.
 type NATSOptions struct {
-	User     string
-	Password string
+	// User and Password are an optional pair, independent of TLS.
+	User, Password string
+	// CAFile enables TLS and trusts the specified PEM roots instead of system roots.
+	CAFile string
+	// CertFile and KeyFile are an optional PEM pair for mutual TLS. They also enable TLS.
+	CertFile, KeyFile string
 	// Subject is the request prefix shared with the site, for example
 	// "confhub.client.v2.edge-01". A read appends read.<namespace>.<group>, so
 	// the broker decides which groups this identity may ask for.
@@ -60,10 +67,12 @@ type natsTransport struct {
 	// confhub.reply, so replies stay inside the site's reply space.
 	replyPrefix string
 	// digestOff latches when the server has no digest responder.
-	digestOff    bool
-	username     string
-	addresses    []string
-	pollInterval time.Duration
+	digestOff       bool
+	username        string
+	secure          bool
+	certFingerprint string
+	addresses       []string
+	pollInterval    time.Duration
 }
 
 // maxDigestKeys matches the server limit: keys past it need another request.
@@ -83,9 +92,9 @@ var errDigestUnsupported = errors.New("confhub: server has no digest responder")
 
 func natsAddress(address string) (string, error) {
 	u, err := url.Parse(address)
-	if err != nil || !strings.HasPrefix(address, "nats://") || u.Hostname() == "" || u.User != nil ||
-		(u.Path != "" && u.Path != "/") || strings.ContainsAny(address, ",?#") {
-		return "", fmt.Errorf("confhub: invalid NATS nats:// address")
+	if err != nil || (!strings.HasPrefix(address, "nats://") && !strings.HasPrefix(address, "tls://")) ||
+		u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || strings.ContainsAny(address, ",?#\\") || strings.HasSuffix(u.Host, ":") {
+		return "", fmt.Errorf("confhub: invalid NATS nats:// or tls:// address")
 	}
 	port := u.Port()
 	if port == "" {
@@ -105,14 +114,16 @@ func literalNATSSubject(subject string) bool {
 }
 
 // Only explicitly configured brokers can receive the password. Preserve the
-// caller's context for the first dial, not for the connection's lifetime.
+// caller's context through the initial handshake, not for the connection's lifetime.
 type natsDialer struct {
 	ctx       context.Context
 	ready     atomic.Bool
+	initialMu sync.Mutex
+	initial   net.Conn
 	addresses []string
 	allowed   map[string]bool
-	user      string
-	password  string
+	options   NATSOptions
+	tlsConfig *tls.Config
 	netDialer net.Dialer
 }
 
@@ -128,44 +139,109 @@ func (d *natsDialer) Dial(network, address string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &passwordNATSConn{Conn: conn, user: d.user, password: d.password}, nil
+	d.initialMu.Lock()
+	if !d.ready.Load() {
+		if err := d.ctx.Err(); err != nil {
+			d.initialMu.Unlock()
+			_ = conn.Close()
+			return nil, err
+		}
+		d.initial = conn
+	}
+	d.initialMu.Unlock()
+	var config *tls.Config
+	if d.tlsConfig != nil {
+		config = d.tlsConfig.Clone()
+		config.ServerName, _, _ = net.SplitHostPort(address)
+	}
+	return &guardedNATSConn{Conn: conn, user: d.options.User, password: d.options.Password, tlsConfig: config}, nil
 }
 
-// nats.go can automatically switch to TLS on a server's first INFO. Check that
-// INFO before nats.go handles it, on every dial, to prohibit TLS and anonymous
-// listeners. Use nats.go's read deadline and bound the INFO line size.
-type passwordNATSConn struct {
+// Close the raw socket to interrupt any initial INFO, TLS or CONNECT/PONG I/O.
+func (d *natsDialer) cancelInitial() {
+	d.initialMu.Lock()
+	defer d.initialMu.Unlock()
+	if d.initial != nil {
+		_ = d.initial.Close()
+	}
+}
+
+func (d *natsDialer) finishInitial(connected bool) error {
+	d.initialMu.Lock()
+	defer d.initialMu.Unlock()
+	d.initial = nil
+	err := d.ctx.Err()
+	if err == nil && connected {
+		d.ready.Store(true)
+	}
+	return err
+}
+
+// The guard negotiates TLS itself so the same CONNECT identity check applies
+// before writing to either a plaintext or encrypted connection.
+func (*natsDialer) SkipTLSHandshake() bool { return true }
+
+type guardedNATSConn struct {
 	net.Conn
 	reader      io.Reader
 	user        string
 	password    string
+	tlsConfig   *tls.Config
 	connectSent bool
 }
 
-var errNATSListener = errors.New("confhub: NATS broker must be a plaintext authenticated listener")
+var errNATSListener = errors.New("confhub: NATS listener does not match configured TLS mode")
 
-func (c *passwordNATSConn) Read(p []byte) (int, error) {
+// bufferedNATSConn preserves any data already read past the server's INFO.
+type bufferedNATSConn struct {
+	net.Conn
+	io.Reader
+}
+
+func (c bufferedNATSConn) Read(p []byte) (int, error) { return c.Reader.Read(p) }
+
+func (c *guardedNATSConn) Read(p []byte) (n int, err error) {
 	if c.reader == nil {
+		// nats.go can redial after an initialization error without closing
+		// the old socket. A rejected greeting or TLS handshake owns cleanup.
+		defer func() {
+			if err != nil {
+				_ = c.Conn.Close()
+			}
+		}()
 		reader := bufio.NewReaderSize(c.Conn, 64<<10)
 		line, err := reader.ReadSlice('\n')
 		if err != nil {
 			return 0, err
 		}
 		var info struct {
-			AuthRequired bool `json:"auth_required"`
 			TLSRequired  bool `json:"tls_required"`
 			TLSAvailable bool `json:"tls_available"`
 		}
 		data, ok := bytes.CutPrefix(line, []byte("INFO "))
-		if !ok || json.Unmarshal(data, &info) != nil || !info.AuthRequired || info.TLSRequired || info.TLSAvailable {
+		if !ok || json.Unmarshal(data, &info) != nil {
 			return 0, errNATSListener
 		}
-		c.reader = io.MultiReader(bytes.NewReader(bytes.Clone(line)), reader)
+		initialInfo := bytes.Clone(line)
+		var stream io.Reader = reader
+		if c.tlsConfig != nil {
+			if !info.TLSRequired && !info.TLSAvailable {
+				return 0, errNATSListener
+			}
+			secure := tls.Client(bufferedNATSConn{c.Conn, reader}, c.tlsConfig)
+			if err := secure.Handshake(); err != nil {
+				return 0, err
+			}
+			c.Conn, stream = secure, secure
+		} else if info.TLSRequired {
+			return 0, errNATSListener
+		}
+		c.reader = io.MultiReader(bytes.NewReader(initialInfo), stream)
 	}
 	return c.reader.Read(p)
 }
 
-func (c *passwordNATSConn) Write(p []byte) (int, error) {
+func (c *guardedNATSConn) Write(p []byte) (int, error) {
 	if !c.connectSent {
 		// nats.go prioritizes URL userinfo over UserInfo options, even on a
 		// server learned from INFO. Enforce the originally configured identity
@@ -178,6 +254,7 @@ func (c *passwordNATSConn) Write(p []byte) (int, error) {
 			Token    string `json:"auth_token"`
 		}
 		if !complete || !ok || json.Unmarshal(data, &auth) != nil || auth.User != c.user || auth.Password != c.password || auth.Token != "" {
+			_ = c.Conn.Close()
 			return 0, ErrUnauthorized
 		}
 		c.connectSent = true
@@ -228,7 +305,43 @@ func nonce() string {
 	return hex.EncodeToString(raw[:])
 }
 
-// ConnectNATS authenticates synchronously to a configured plaintext broker. The caller owns the
+// natsTLSSettings uses the system roots unless a custom CA is supplied. TLS
+// materials apply to the whole broker list; without them, schemes must agree.
+func natsTLSSettings(addresses []string, options NATSOptions) (*tls.Config, error) {
+	if (options.CertFile == "") != (options.KeyFile == "") {
+		return nil, fmt.Errorf("confhub: NATS CertFile and KeyFile must be supplied together")
+	}
+	explicit := options.CAFile != "" || options.CertFile != ""
+	secure := explicit || strings.HasPrefix(addresses[0], "tls://")
+	if !explicit {
+		for _, address := range addresses {
+			if strings.HasPrefix(address, "tls://") != secure {
+				return nil, fmt.Errorf("confhub: NATS broker addresses must use one TLS mode per connection")
+			}
+		}
+	}
+	if !secure {
+		return nil, nil
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if options.CAFile != "" {
+		data, err := os.ReadFile(options.CAFile)
+		config.RootCAs = x509.NewCertPool()
+		if err != nil || !config.RootCAs.AppendCertsFromPEM(data) {
+			return nil, fmt.Errorf("confhub: unable to load NATS CAFile")
+		}
+	}
+	if options.CertFile != "" {
+		cert, err := tls.LoadX509KeyPair(options.CertFile, options.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("confhub: unable to load NATS client certificate and key")
+		}
+		config.Certificates = []tls.Certificate{cert}
+	}
+	return config, nil
+}
+
+// ConnectNATS connects synchronously to a broker over the selected TLS mode. The caller owns the
 // returned connection and must share it: one connection per identity, handed to
 // New through Options.Conn. ConfHub never dials on its own, so a process decides
 // how many connections it needs.
@@ -248,8 +361,12 @@ func ConnectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 		}
 		normalized = append(normalized, value)
 	}
-	if strings.TrimSpace(options.User) == "" || options.Password == "" {
-		return nil, fmt.Errorf("confhub: NATS requires User and Password")
+	if (options.User == "") != (options.Password == "") || (options.User != "" && strings.TrimSpace(options.User) == "") {
+		return nil, fmt.Errorf("confhub: NATS User and Password must be supplied together")
+	}
+	tlsConfig, err := natsTLSSettings(normalized, options)
+	if err != nil {
+		return nil, err
 	}
 	if timeout < 0 {
 		return nil, fmt.Errorf("confhub: NATS timeout must be positive")
@@ -261,23 +378,30 @@ func ConnectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 	normalized = slices.Compact(normalized)
 	dialer := &natsDialer{
 		ctx: ctx, addresses: normalized, allowed: make(map[string]bool), netDialer: net.Dialer{Timeout: timeout},
-		user: options.User, password: options.Password,
+		options: options, tlsConfig: tlsConfig,
 	}
 	for _, address := range normalized {
 		u, _ := url.Parse(address)
 		dialer.allowed[u.Host] = true
 	}
-	conn, err := nats.Connect(strings.Join(normalized, ","), nats.UserInfo(options.User, options.Password),
+	connectOptions := []nats.Option{nats.UserInfo(options.User, options.Password),
 		nats.SetCustomDialer(dialer), nats.SkipHostLookup(), nats.Timeout(timeout),
 		nats.MaxReconnects(-1), nats.ReconnectBufSize(-1), nats.Name("confhub"),
 		// Keep errors available through LastError without nats.go logging
 		// unsolicited broker messages to stderr.
-		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}))
-	if ctx.Err() != nil {
+		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}),
+	}
+	if tlsConfig != nil {
+		connectOptions = append(connectOptions, nats.Secure(tlsConfig))
+	}
+	stopCancel := context.AfterFunc(ctx, dialer.cancelInitial)
+	defer stopCancel()
+	conn, err := nats.Connect(strings.Join(normalized, ","), connectOptions...)
+	if contextErr := dialer.finishInitial(err == nil); contextErr != nil {
 		if conn != nil {
 			conn.Close()
 		}
-		return nil, ctx.Err()
+		return nil, contextErr
 	}
 	if err != nil {
 		// Never relay a broker's free-form handshake error to the caller.
@@ -289,7 +413,6 @@ func ConnectNATS(ctx context.Context, addresses []string, timeout time.Duration,
 		}
 		return nil, fmt.Errorf("confhub: connect NATS: %w", ErrUnavailable)
 	}
-	dialer.ready.Store(true)
 	return conn, nil
 }
 
@@ -310,12 +433,22 @@ func newNATSTransport(conn *nats.Conn, options NATSOptions) (*natsTransport, err
 	if !ok || !dialer.ready.Load() {
 		return nil, fmt.Errorf("confhub: Options.Conn must be created with ConnectNATS")
 	}
-	if (options.User != "" || options.Password != "") && (options.User != dialer.user || options.Password != dialer.password) {
+	dialOptions := dialer.options
+	if (options.User != "" || options.Password != "") && (options.User != dialOptions.User || options.Password != dialOptions.Password) {
 		return nil, fmt.Errorf("confhub: NATS credentials must match Options.Conn")
+	}
+	if (options.CAFile != "" || options.CertFile != "" || options.KeyFile != "") &&
+		(options.CAFile != dialOptions.CAFile || options.CertFile != dialOptions.CertFile || options.KeyFile != dialOptions.KeyFile) {
+		return nil, fmt.Errorf("confhub: NATS TLS settings must match Options.Conn")
+	}
+	var fingerprint string
+	if dialer.tlsConfig != nil && len(dialer.tlsConfig.Certificates) != 0 {
+		fingerprint = digest(dialer.tlsConfig.Certificates[0].Certificate[0])
 	}
 	return &natsTransport{
 		conn: conn, subject: options.Subject, replyPrefix: replyPrefixFor(options.Subject),
-		username: dialer.user, addresses: dialer.addresses, pollInterval: options.PollInterval,
+		username: dialOptions.User, secure: dialer.tlsConfig != nil, certFingerprint: fingerprint,
+		addresses: dialer.addresses, pollInterval: options.PollInterval,
 	}, nil
 }
 

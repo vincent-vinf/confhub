@@ -26,12 +26,17 @@ func (c *Client) initCache(directory string) error {
 		Transport string `json:",omitempty"`
 		Subject   string `json:",omitempty"`
 		// Entries stay separated by the account or broker user they were read for.
-		Username string `json:",omitempty"`
+		Username        string `json:",omitempty"`
+		CertFingerprint string `json:",omitempty"`
 	}{Addresses: addresses, Tags: c.tags}
 	if c.nats != nil {
-		identity.Transport = "nats-v2-password"
+		identity.Transport = "nats-v2-plaintext"
+		if c.nats.secure {
+			identity.Transport = "nats-v2-tls"
+		}
 		identity.Subject = c.nats.subject
 		identity.Username = c.nats.username
+		identity.CertFingerprint = c.nats.certFingerprint
 	} else if c.credentials != nil {
 		identity.Username = c.credentials.username
 	}

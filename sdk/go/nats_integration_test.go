@@ -13,11 +13,11 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
-// Run against a dedicated password-authenticated broker with a negotiated max_payload.
+// Run against a dedicated broker with a negotiated max_payload.
 func TestNATSBrokerIntegration(t *testing.T) {
 	address := os.Getenv("CONFHUB_TEST_GO_SDK_NATS_URL")
 	if address == "" {
-		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL and CONFHUB_TEST_GO_SDK_NATS_{USER,PASSWORD} for a dedicated password-authenticated broker")
+		t.Skip("set CONFHUB_TEST_GO_SDK_NATS_URL for a dedicated broker; the credential and TLS files are optional")
 	}
 	options := brokerIntegrationNATSOptions()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -370,6 +370,7 @@ func TestNATSBrokerSmallPayloadIntegration(t *testing.T) {
 func brokerIntegrationNATSOptions() NATSOptions {
 	return NATSOptions{
 		User: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_USER"), Password: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_PASSWORD"),
+		CAFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_CA_FILE"), CertFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_CERT_FILE"), KeyFile: os.Getenv("CONFHUB_TEST_GO_SDK_NATS_KEY_FILE"),
 		Subject: "confhub.client.v2.test." + strings.TrimPrefix(nats.NewInbox(), "_INBOX."), PollInterval: 100 * time.Millisecond,
 	}
 }

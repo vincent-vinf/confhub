@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import unittest
@@ -42,6 +43,21 @@ class NATSOptionsTest(unittest.TestCase):
         self.assertEqual(options.reply_prefix, "confhub.reply.v2")
         self.assertEqual(options.poll_interval, 2)
         self.assertNotIn("test-password", repr(options))
+        self.assertIsNone(NATSOptions().user)
+        self.assertIsNone(NATSOptions().password)
+        self.assertEqual(NATSOptions("", ""), NATSOptions())
+        for credentials in (("", None), (None, ""), (" ", ""), ("reader", "")):
+            with self.subTest(credentials=credentials), self.assertRaises(ValueError):
+                NATSOptions(*credentials)
+        for kwargs in (
+            {"cert_file": "client.pem"},
+            {"key_file": "client.key"},
+            {"tls": False, "ca_file": "ca.pem"},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                NATSOptions(**kwargs)
+        with self.assertRaisesRegex(ValueError, "tls=False"):
+            AsyncClient(["tls://broker:4222"], nats=NATSOptions(tls=False))
         for field in ("user", "password"):
             for invalid in ("", " \t\n", None):
                 with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
@@ -80,7 +96,7 @@ class NATSOptionsTest(unittest.TestCase):
                 replace(options, poll_interval=interval)
         for address in (
             "broker:4222",
-            "tls://broker:4222",
+            "tls://reader:password@broker:4222",
             "https://broker:4222",
             "nats://@broker:4222",
             "nats://user:pass@broker:4222",
@@ -148,7 +164,7 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
 
     def configure_broker(
         self, *, password="test-password", deny_publish=None, deny_subscribe=None,
-        anonymous=False,
+        anonymous=False, tls=False, mutual_tls=False,
     ):
         config = f"listen: 127.0.0.1:{self.port}\nmax_payload: 1048576\n"
         if not anonymous:
@@ -162,6 +178,13 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
                 'authorization { users: ['
                 f'{{ user: "reader"; password: "{password}";{permissions} }},'
                 '{ user: "responder"; password: "responder-test" } ] }\n'
+            )
+        if tls:
+            config += (
+                f'tls {{ cert_file: "{self.root / "server.pem"}"; '
+                f'key_file: "{self.root / "server.key"}"; '
+                f'ca_file: "{self.root / "server.pem"}"; '
+                f'verify: {str(mutual_tls).lower()} }}\n'
             )
         self.config.write_text(config)
 
@@ -192,16 +215,100 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             process.terminate()
             await asyncio.wait_for(process.wait(), 5)
 
-    async def responder(self, callback):
+    async def responder(self, callback, *, anonymous=False, tls=None):
         import nats
 
-        connection = await nats.connect(self.address, user="responder", password="responder-test")
+        address = self.address.replace("127.0.0.1", "localhost") if tls else self.address
+        connection = await nats.connect(
+            address,
+            user=None if anonymous else "responder",
+            password=None if anonymous else "responder-test",
+            tls=tls,
+        )
         self.addAsyncCleanup(connection.close)
         await connection.subscribe(
             f"{self.options.subject}.read.>", cb=callback(connection)
         )
         await connection.flush()
         return connection
+
+    async def test_plaintext_anonymous_and_requires_tls_for_entire_pool(self):
+        await self.stop_broker(self.process)
+        self.configure_broker(anonymous=True)
+        await self.start_broker()
+        key = Key("demo")
+        value = Snapshot(key, 1, "id", 1, 1, "anonymous", "text")
+
+        def respond(connection):
+            async def handler(message):
+                await connection.publish(message.reply, reply("ok", value))
+
+            return handler
+
+        await self.responder(respond, anonymous=True)
+        for options in (replace(self.options, user=None, password=None), self.options):
+            async with AsyncClient([self.address], nats=options) as client:
+                self.assertEqual(await client.get(key), value)
+        addresses = [self.address.replace("nats://", "tls://"), self.address]
+        with self.assertRaisesRegex(ValueError, "mixed NATS address schemes"):
+            AsyncClient(addresses, nats=self.options)
+        async with AsyncClient(
+            addresses, nats=replace(self.options, tls=True), timeout=0.3
+        ) as client:
+            with self.assertRaises(Unavailable):
+                await client.get(key)
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires openssl")
+    async def test_verified_tls_with_and_without_password_and_optional_mtls(self):
+        await self.stop_broker(self.process)
+        cert = self.root / "server.pem"
+        private_key = self.root / "server.key"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                "-keyout", os.fspath(private_key), "-out", os.fspath(cert),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        key = Key("demo")
+        value = Snapshot(key, 1, "id", 1, 1, "encrypted", "text")
+        nats_address = self.address.replace("127.0.0.1", "localhost")
+        tls_address = nats_address.replace("nats://", "tls://")
+
+        def respond(connection):
+            async def handler(message):
+                await connection.publish(message.reply, reply("ok", value))
+
+            return handler
+
+        for anonymous, mutual_tls in ((True, False), (False, False), (True, True)):
+            with self.subTest(anonymous=anonymous, mutual_tls=mutual_tls):
+                self.configure_broker(anonymous=anonymous, tls=True, mutual_tls=mutual_tls)
+                await self.start_broker()
+                context = ssl.create_default_context(cafile=cert)
+                options = replace(self.options, ca_file=cert)
+                if anonymous:
+                    options = replace(options, user=None, password=None)
+                if mutual_tls:
+                    context.load_cert_chain(cert, private_key)
+                    options = replace(options, cert_file=cert, key_file=private_key)
+                responder = await self.responder(respond, anonymous=anonymous, tls=context)
+                for addresses in ([tls_address], [nats_address], [tls_address, nats_address]):
+                    async with AsyncClient(addresses, nats=options) as client:
+                        self.assertEqual(await client.get(key), value)
+                if not mutual_tls:
+                    for address, rejected in (
+                        (tls_address, replace(options, ca_file=None)),  # untrusted CA
+                        (self.address, options),  # trusted cert, wrong hostname
+                        (nats_address, replace(options, ca_file=None, tls=False)),
+                    ):
+                        async with AsyncClient([address], nats=rejected, timeout=0.3) as client:
+                            with self.assertRaises(Unavailable):
+                                await client.get(key)
+                await responder.close()
+                await self.stop_broker(self.process)
 
     async def test_get_poll_tombstone_cache_and_close(self):
         key = Key("demo")
@@ -352,6 +459,8 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
         for addresses, options, same_root in (
             ([self.address], replace(self.options, password="rotated"), True),
             ([self.address], replace(self.options, user="another-user"), False),
+            ([self.address], replace(self.options, user=None, password=None), False),
+            ([self.address], replace(self.options, tls=True), False),
             ([self.address], replace(self.options, subject="confhub.client.v2.other"), False),
             (["nats://127.0.0.1:1"], self.options, False),
         ):
@@ -408,14 +517,18 @@ class NATSIntegrationTest(unittest.IsolatedAsyncioTestCase):
             ({"password": "rotated"}, Unauthorized),
             ({"deny_publish": self.options.request_subject(key)}, Forbidden),
             ({"deny_subscribe": self.options.reply_subject(key, "*")}, Forbidden),
-            ({"anonymous": True}, Unauthorized),
+            # The broker still requires credentials; the SDK does not synthesize them.
+            ({}, Unauthorized),
         ):
             with self.subTest(error=error, fields=tuple(settings)):
                 await self.stop_broker(self.process)
                 self.configure_broker(**settings)
                 await self.start_broker()
                 async with AsyncClient(
-                    [self.address], nats=self.options, cache_dir=cache_dir, timeout=0.5
+                    [self.address],
+                    nats=self.options if settings else replace(self.options, user=None, password=None),
+                    cache_dir=cache_dir,
+                    timeout=0.5,
                 ) as client:
                     with self.assertRaises(error):
                         await client.get(key)

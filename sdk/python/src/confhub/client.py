@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .cache import DiskCache
-from .nats import NATSOptions, NATSTransport, validate_addresses
+from .nats import NATSOptions, NATSTransport
 from .types import (
     MAX_WIRE_BYTES,
     BadRequest,
@@ -76,9 +76,7 @@ class AsyncClient:
             raise ValueError("account and username must match")
         if bool(name) != bool(password):
             raise ValueError("username and password must be provided together")
-        if nats is not None:
-            validate_addresses(addresses)
-        else:
+        if nats is None:
             for address in addresses:
                 parsed = urlsplit(address)
                 if (
@@ -102,7 +100,7 @@ class AsyncClient:
             raise ValueError("invalid routing tags")
         self._addresses = tuple(address.rstrip("/") for address in addresses)
         credentials = (name, password) if name else None
-        self._nats = NATSTransport(self._addresses, nats, timeout) if nats is not None else None
+        self._nats = NATSTransport(addresses, nats, timeout) if nats is not None else None
         self._tags = json.dumps(context, sort_keys=True, ensure_ascii=False)
         self._timeout = timeout
         self._session: aiohttp.ClientSession | None = None
@@ -111,15 +109,7 @@ class AsyncClient:
         self._records: dict[Key, Snapshot] = {}
         cache_scope = self._addresses
         if self._nats is not None:
-            options = self._nats.options
-            identity = json.dumps(
-                [
-                    "nats-password-v2",
-                    options.subject,
-                    options.user,
-                ]
-            )
-            cache_scope = (*cache_scope, identity)
+            cache_scope = (*cache_scope, self._nats.cache_identity)
         elif name:
             # HTTP cache entries stay separated by the account they were read for.
             cache_scope = (*cache_scope, "http", name)

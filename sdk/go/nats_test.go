@@ -41,7 +41,7 @@ func TestNATSOptionValidation(t *testing.T) {
 		{Addresses: []string{"tls://broker"}},
 		{Addresses: []string{"nats://broker"}},
 	} {
-		if client, err := New(options); err == nil || !strings.Contains(err.Error(), "nats://") {
+		if client, err := New(options); err == nil || !strings.Contains(err.Error(), "Options.NATS") {
 			if client != nil {
 				client.Stop()
 			}
@@ -72,7 +72,7 @@ func TestNATSOptionValidation(t *testing.T) {
 		}
 	}
 
-	for _, address := range []string{"broker:4222", "tls://broker:4222", "http://broker:4222", "wss://broker:4222", "nats://user@broker", "nats://user:example-secret@broker", "nats://broker?", "nats://broker/path", "nats://broker,nats://other", "nats://broker:65536"} {
+	for _, address := range []string{"broker:4222", "tls://user:secret@broker", "http://broker:4222", "wss://broker:4222", "nats://user@broker", "nats://user:example-secret@broker", "nats://broker?", "nats://broker/path", "nats://broker,nats://other", "nats://broker:65536"} {
 		if _, err := natsAddress(address); err == nil {
 			t.Errorf("accepted address %q", address)
 		}
@@ -80,14 +80,21 @@ func TestNATSOptionValidation(t *testing.T) {
 	if address, err := natsAddress("nats://[::1]"); err != nil || address != "nats://[::1]:4222" {
 		t.Fatalf("IPv6 default port: %q, %v", address, err)
 	}
+	if address, err := natsAddress("tls://broker/"); err != nil || address != "tls://broker:4222" {
+		t.Fatalf("TLS default port: %q, %v", address, err)
+	}
+	if _, err := ConnectNATS(ctx, []string{"nats://broker", "tls://broker"}, time.Second, NATSOptions{}); err == nil || !strings.Contains(err.Error(), "one TLS mode") {
+		t.Fatalf("mixed TLS and plaintext addresses must be rejected before dialing: %v", err)
+	}
 	for _, tc := range []struct {
 		options NATSOptions
 		want    string
 	}{
-		{NATSOptions{}, "User and Password"},
 		{NATSOptions{User: "example", Subject: "confhub.client.v2.edge-01"}, "User and Password"},
 		{NATSOptions{Password: "example-secret", Subject: "confhub.client"}, "User and Password"},
-		{NATSOptions{Subject: "confhub.client.v2." + strings.Repeat("a", 110)}, "User and Password"},
+		{NATSOptions{CertFile: "no-key"}, "CertFile and KeyFile"},
+		{NATSOptions{CAFile: "missing-ca.pem"}, "CAFile"},
+		{NATSOptions{Subject: "confhub.client.v2." + strings.Repeat("a", 111)}, "subject"},
 		{NATSOptions{Subject: "custom.>"}, "subject"},
 		{NATSOptions{Subject: "custom..get"}, "subject"},
 		{NATSOptions{Subject: "custom. get"}, "subject"},
@@ -113,28 +120,35 @@ func TestNATSOptionValidation(t *testing.T) {
 	}
 }
 
-func TestNATSPasswordHandshakeRejectsOtherModes(t *testing.T) {
-	for _, line := range []string{
-		"INFO {}\r\n",
-		"INFO {\"auth_required\":true,\"tls_required\":true}\r\n",
-		"INFO {\"auth_required\":true,\"tls_available\":true}\r\n",
+func TestNATSHandshakeHonorsConfiguredPlaintextAndIdentity(t *testing.T) {
+	for _, test := range []struct {
+		info string
+		want error
+	}{
+		{"INFO {}\r\n", nil},
+		{"INFO {\"auth_required\":true,\"tls_required\":true}\r\n", errNATSListener},
+		{"INFO {\"tls_available\":true}\r\n", nil},
 	} {
 		client, server := net.Pipe()
-		go func() {
-			defer server.Close()
-			_, _ = io.WriteString(server, line)
-		}()
-		guard := &passwordNATSConn{Conn: client}
-		if _, err := guard.Read(make([]byte, 64)); !errors.Is(err, errNATSListener) {
-			t.Errorf("handshake allowed an anonymous or TLS listener: %v", err)
+		go func() { _, _ = io.WriteString(server, test.info) }()
+		guard := &guardedNATSConn{Conn: client}
+		if _, err := guard.Read(make([]byte, 64)); !errors.Is(err, test.want) {
+			t.Errorf("handshake for %q: got %v, want %v", test.info, err, test.want)
+		}
+		if test.want != nil {
+			_ = server.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := server.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Errorf("rejected handshake left the socket open: %v", err)
+			}
 		}
 		_ = guard.Close()
+		_ = server.Close()
 	}
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
 	_ = client.SetWriteDeadline(time.Now().Add(time.Second))
-	guard := &passwordNATSConn{Conn: client, user: "reader", password: "password-fixture"}
+	guard := &guardedNATSConn{Conn: client, user: "reader", password: "password-fixture"}
 	for _, line := range []string{
 		"CONNECT {\"user\":\"different\",\"pass\":\"password-fixture\"}\r\n",
 		"CONNECT {\"user\":\"reader\",\"pass\":\"different\"}\r\n",
@@ -204,6 +218,8 @@ func TestNATSCacheIsolation(t *testing.T) {
 	for _, change := range []func(*natsTransport){
 		func(n *natsTransport) { n.subject = defaultNATSSubject + ".edge-02" },
 		func(n *natsTransport) { n.username = "edge-02" },
+		func(n *natsTransport) { n.username = "" },
+		func(n *natsTransport) { n.secure = true },
 	} {
 		changed := baseline
 		change(&changed)
@@ -219,6 +235,14 @@ func TestNATSCacheIsolation(t *testing.T) {
 	copied := baseline
 	if cachePath(&copied) != original {
 		t.Error("identical authorization context did not reuse cache")
+	}
+	copied.secure = true
+	withoutCert := cachePath(&copied)
+	copied.certFingerprint = "cert-a"
+	firstCert := cachePath(&copied)
+	copied.certFingerprint = "cert-b"
+	if firstCert == withoutCert || firstCert == cachePath(&copied) {
+		t.Error("TLS client certificate identities share a disk cache")
 	}
 }
 

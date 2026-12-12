@@ -1,13 +1,18 @@
-"""Optional, password-authenticated NATS business configuration transport."""
+"""Optional NATS business configuration transport."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
+import os
 import re
 import secrets
+import ssl
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -34,17 +39,22 @@ _REPLY_ERRORS = {
     "unavailable": (Unavailable, "NATS configuration unavailable"),
 }
 _KEY_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_CERT_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.S)
 
 
 @dataclass(frozen=True)
 class NATSOptions:
-    user: str
-    password: str = field(repr=False)
+    user: str | None = None
+    password: str | None = field(default=None, repr=False)
     # The request prefix carries the site, for example "confhub.client.v2.edge-01".
     # A read appends ".read.<namespace>.<group>", so the broker ACL decides which
     # configuration groups this identity may ask for.
     subject: str = "confhub.client.v2"
     poll_interval: float = 2.0
+    tls: bool | None = field(default=None, kw_only=True)
+    ca_file: str | os.PathLike[str] | None = field(default=None, kw_only=True)
+    cert_file: str | os.PathLike[str] | None = field(default=None, kw_only=True)
+    key_file: str | os.PathLike[str] | None = field(default=None, repr=False, kw_only=True)
 
     @property
     def reply_prefix(self) -> str:
@@ -57,10 +67,21 @@ class NATSOptions:
         return f"{self.reply_prefix}.read.{key.namespace}.{key.group}.{nonce}"
 
     def __post_init__(self) -> None:
+        if self.user == "" and self.password == "":
+            object.__setattr__(self, "user", None)
+            object.__setattr__(self, "password", None)
         for name in ("user", "password"):
             value = getattr(self, name)
-            if not isinstance(value, str) or not value.strip():
-                raise ValueError(f"NATS {name} is required")
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"NATS {name} must be nonblank")
+        if (self.user is None) != (self.password is None):
+            raise ValueError("NATS user and password must be provided together")
+        if self.tls is not None and not isinstance(self.tls, bool):
+            raise ValueError("NATS tls must be a boolean")
+        if (self.cert_file is None) != (self.key_file is None):
+            raise ValueError("NATS cert_file and key_file must be provided together")
+        if self.tls is False and self._has_tls_files:
+            raise ValueError("NATS tls=False conflicts with TLS files")
         if (
             len(self.subject) > 128
             or self.subject.startswith("_INBOX.")
@@ -72,17 +93,22 @@ class NATSOptions:
         if not math.isfinite(self.poll_interval) or self.poll_interval < 0.1:
             raise ValueError("NATS poll_interval must be at least 0.1 seconds")
 
+    @property
+    def _has_tls_files(self) -> bool:
+        return self.ca_file is not None or self.cert_file is not None
 
-def validate_addresses(addresses: Sequence[str]) -> None:
+
+def _tls_enabled(addresses: Sequence[str], options: NATSOptions) -> bool:
+    schemes: set[str] = set()
     for address in addresses:
-        message = "NATS addresses must be explicit nats:// URLs without user information"
+        message = "NATS addresses must be explicit nats:// or tls:// URLs without user information"
         try:
             parsed = urlsplit(address)
             port = parsed.port
         except ValueError:
             raise ValueError(message) from None
         if (
-            not address.startswith("nats://")
+            not address.startswith(("nats://", "tls://"))
             or not parsed.hostname
             or port == 0
             or parsed.netloc.endswith(":")
@@ -92,6 +118,31 @@ def validate_addresses(addresses: Sequence[str]) -> None:
             or any(c in address for c in ",?#\\")
         ):
             raise ValueError(message)
+        schemes.add(parsed.scheme)
+    explicit_tls = bool(options.tls or options._has_tls_files)
+    if options.tls is False and "tls" in schemes:
+        raise ValueError("NATS tls=False conflicts with tls:// addresses")
+    if len(schemes) > 1 and not explicit_tls:
+        raise ValueError("mixed NATS address schemes require tls=True or TLS files")
+    return explicit_tls or "tls" in schemes
+
+
+def _verified_tls(options: NATSOptions) -> tuple[ssl.SSLContext, str | None]:
+    context = ssl.create_default_context(cafile=options.ca_file)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    if options.cert_file is None or options.key_file is None:
+        return context, None
+    # Load and fingerprint the same public certificate, including during rotation.
+    chain = _CERT_PEM.findall(Path(options.cert_file).read_bytes())
+    if not chain:
+        raise ValueError("NATS client certificate must be PEM")
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(chain[0].decode("ascii"))).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="confhub-nats-") as directory:
+        cert_file = Path(directory) / "cert.pem"
+        cert_file.write_bytes(b"\n".join(chain) + b"\n")
+        # The key is never copied. Suppress interactive password prompts.
+        context.load_cert_chain(cert_file, options.key_file, password=b"")
+    return context, fingerprint
 
 
 class NATSTransport:
@@ -101,6 +152,7 @@ class NATSTransport:
         options: NATSOptions,
         timeout: float,
     ) -> None:
+        use_tls = _tls_enabled(addresses, options)
         try:
             from nats.aio.client import Client
             from nats.errors import (
@@ -112,21 +164,26 @@ class NATSTransport:
         except ImportError as exc:
             raise ImportError("NATS transport requires confhub-sdk[nats]") from exc
 
-        class PasswordClient(Client):
+        self._tls: ssl.SSLContext | None
+        self._tls, cert_fingerprint = _verified_tls(options) if use_tls else (None, None)
+        self.cache_identity = json.dumps(
+            ["nats-v2", options.subject, options.user, use_tls, cert_fingerprint]
+        )
+
+        class ConfiguredClient(Client):
             async def _process_info(
                 self, info: dict[str, Any], initial_connection: bool = False
             ) -> None:
-                # nats-py otherwise auto-upgrades to TLS and trusts discovery
-                # from plaintext INFO. Keep failover on the configured addresses.
-                if initial_connection:
-                    if info.get("tls_required"):
-                        raise Error("NATS TLS is not supported")
-                    if info.get("auth_required") is not True:
-                        raise AuthorizationError()
+                # Do not allow the broker to change the configured transport mode
+                # or supply new endpoints, including over verified TLS.
+                if initial_connection and not use_tls and info.get("tls_required"):
+                    raise Error(
+                        "NATS broker requires TLS but the client is configured for plaintext"
+                    )
                 filtered = {key: value for key, value in info.items() if key != "connect_urls"}
                 await super()._process_info(filtered, initial_connection=initial_connection)
 
-        self._factory = PasswordClient
+        self._factory = ConfiguredClient
         self._transport_error = Error
         self._authorization_errors = (AuthorizationError, AuthenticationExpiredError)
         self._broker_denial: type[Unauthorized] | type[Forbidden] | None = None
@@ -190,6 +247,8 @@ class NATSTransport:
                     servers=list(self._addresses),
                     user=self.options.user,
                     password=self.options.password,
+                    # nats-py treats a supplied context as a TLS requirement for the entire pool.
+                    tls=self._tls,
                     allow_reconnect=True,
                     connect_timeout=math.ceil(self._timeout),
                     error_cb=self._broker_error,
